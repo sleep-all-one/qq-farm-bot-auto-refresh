@@ -27,7 +27,7 @@ jobs:
           git fetch -q --depth 1 origin 3f15e4f5b20c7a313d5087bd44f8555ca89ddfdf
           git checkout -q FETCH_HEAD
           cd "$GITHUB_WORKSPACE"
-          mkdir -p web/public core/src/gameConfig/seed_images_named
+          mkdir -p web/public core/src/gameConfig/seed_images_named/mutant
           cp -a /tmp/upstream404/web/public/restaurant-assets web/public/
           cp -a /tmp/upstream404/core/src/gameConfig/seed_images_named/mutant/snowSkin.png core/src/gameConfig/seed_images_named/mutant/
           cp -a /tmp/upstream404/core/src/utils/tsdk*.wasm core/src/utils/
