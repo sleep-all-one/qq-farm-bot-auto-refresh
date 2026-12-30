@@ -207,7 +207,7 @@ test('藏品栅格与宠物页不再钉死视口高度', () => {
 
 test('场景是全局状态，菜单和页面一起切', () => {
   assert.match(sceneStore, /defineStore\('scene'/)
-  assert.match(sceneStore, /ref<GameScene>\(localStorage\.getItem\(SCENE_KEY\) === 'ranch' \? 'ranch' : 'farm'\)/)
+  assert.match(sceneStore, /saved === 'ranch' \|\| saved === 'restaurant' \? saved : 'farm'/)
   assert.match(sceneStore, /function setScene\(value: GameScene\)/)
   assert.doesNotMatch(sceneStore, /api\.|\$fetch|axios/, '场景只是浏览偏好，不该发请求')
 
@@ -238,9 +238,11 @@ test('牧场不再单列菜单入口，只有农场有的页面在牧场场景�
   // 宠物和分析只有农场一套，切到牧场后菜单里留着它们只会显示对不上的农场数据。
   assert.match(menu, /label: '宠物',[\s\S]{0,120}scenes: \['farm'\]/)
   assert.match(menu, /label: '分析',[\s\S]{0,120}scenes: \['farm'\]/)
-  assert.match(sidebar, /!item\.scenes \|\| item\.scenes\.includes\(scene\.value\)/)
+  assert.match(sidebar, /getSceneMenuItems\(scene\.value\)/)
   // 停在农场专属页时切场景要跟着菜单走，否则用户看到的是与场景对不上的页面。
-  assert.match(layout, /availablePaths[\s\S]{0,220}router\.replace\('\/personal'\)/)
+  assert.match(layout, /availablePaths[\s\S]{0,600}router\.replace\(target\)/)
+  assert.match(layout, /const target = remembered && availablePaths\.value\.has\(remembered\) \? remembered : '\/'/)
+  assert.match(layout, /lastPathByScene/, '切回场景要回到离开时的页面，而不是每次兜底')
 })
 
 test('牧场协议只收在场景壳里，页面不各自复制门控与两阶段提交', () => {

@@ -8,6 +8,7 @@ const { types } = require('../../utils/proto');
 const { toLong, toNum, log, logWarn, sleep, randomDelay } = require('../../utils/utils');
 const { getFarmingSkillGiftCount } = require('../dog-skill-gifts');
 const { recordFriendDogFromEnterReply } = require('./pet-cache');
+const { buildLedgerAttribution } = require('../../utils/ledger-attribution');
 const {
     syncKnownFriendGidsFromRecentVisitors,
     fetchQqFriendsByKnownGids,
@@ -232,16 +233,50 @@ export async function helpFarming(friendGid: number, landIds: number[], stopWhen
     }
 }
 
+const STEAL_GONE_CODE: number = 1001040;
+
 export async function stealHarvest(friendGid: number, landIds: number[]): Promise<any> {
     const body: Uint8Array = types.HarvestRequest.encode(types.HarvestRequest.create({
         land_ids: landIds,
         host_gid: toLong(friendGid),
         is_all: true,
     })).finish();
-    const { body: replyBody } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', body);
-    const reply: any = types.HarvestReply.decode(replyBody);
-    schedulerRef().updateOperationLimits(reply.operation_limits);
-    return reply;
+    try {
+        // 1001040 已在底层标记为预期错误：不再打 `[系统] ... code=1001040 果实被人摘走` 的原始协议告警。
+        // 显式归因：偷取用的也是 PlantService.Harvest，不标注会被账本当成自家「收获」；
+        // 偷菜本身不掉金币，唯一会出现的金币变动是好友护主犬看护成功后的扣款。
+        const { body: replyBody } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', body, {
+            expectedErrorCodes: [STEAL_GONE_CODE],
+            ledgerAttribution: buildLedgerAttribution({
+                domain: 'steal',
+                defaultSource: '好友农场',
+                action: 'harvest',
+                detail: '偷取好友作物（被护主犬看护扣款）',
+                summaryAction: '偷取好友作物',
+                method: 'PlantService.Harvest',
+                // 偷取本身不掉金币：这条归因只会解释护主犬看护造成的扣款（负数），不能拿去解释入账
+                direction: 'out',
+            }),
+        });
+        const reply: any = types.HarvestReply.decode(replyBody);
+        schedulerRef().updateOperationLimits(reply.operation_limits);
+        // 回包里带了哪些地块就只认可哪些；服务端在某些场景不回 land 列表，此时按请求全部视为成功。
+        const replyLands: any[] = Array.isArray(reply.land) ? reply.land : [];
+        const requested: Set<number> = new Set((landIds || []).map((id: any) => toNum(id)));
+        const confirmed: number[] = [...new Set(replyLands
+            .map((land: any) => toNum(land && land.id))
+            .filter((id: number) => id > 0 && requested.has(id)))];
+        return {
+            effect: 'confirmed',
+            landIds: confirmed.length > 0 ? confirmed : [...requested],
+            raw: reply,
+        };
+    } catch (e: any) {
+        if (e instanceof GatewayError && e.code === STEAL_GONE_CODE) {
+            return { effect: 'gone', landIds: [], code: e.code };
+        }
+        throw e;
+    }
 }
 
 /**
@@ -274,7 +309,19 @@ export async function helpHarvest(friendGid: number, landIds: number[]): Promise
         reason: 2,
         mode: 3,
     })).finish();
-    const { body: replyBody } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', body);
+    // 帮收同样走 PlantService.Harvest，但不产生金币变动；显式归因避免与自家收获/偷取混淆。
+    const { body: replyBody } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', body, {
+        ledgerAttribution: buildLedgerAttribution({
+            domain: 'help',
+            defaultSource: '好友农场',
+            action: 'harvest',
+            detail: '帮好友收获作物',
+            summaryAction: '帮好友收获作物',
+            method: 'PlantService.Harvest',
+            // 帮好友收获不产生任何货币变动
+            direction: 'none',
+        }),
+    });
     const reply: any = types.HarvestReply.decode(replyBody);
     schedulerRef().updateOperationLimits(reply.operation_limits);
     return reply;
@@ -398,4 +445,3 @@ export async function putSocialItem(friendGid: number, landId: number, itemId: n
     const { body: replyBody } = await sendMsgAsync('gamepb.plantpb.PlantService', 'PutSocialItem', body);
     return types.PutSocialItemReply.decode(replyBody);
 }
-

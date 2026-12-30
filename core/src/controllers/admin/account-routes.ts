@@ -20,6 +20,7 @@ const { updateRuntimeConfig, getRuntimeConfig, getDefaultSystemConfig, getDevice
 const { formatSystemDateTime24 } = require('../../utils/utils');
 const { bindWxCredentialFromCode, peekWxCredentialOpenid } = require('../../services/wx-login/credential-binding');
 const { DEFAULT_WX_KICKOUT_RELOGIN } = require('../../services/wx-login/reconnect-config');
+const { accountKey } = require('../../services/ledger-store');
 
 const {
     getAccId,
@@ -278,6 +279,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 isWarn: req.query.isWarn,
                 timeFrom: req.query.timeFrom || '',
                 timeTo: req.query.timeTo || '',
+                scene: req.query.scene || '',
             };
 
             for (const accId of accountIds) {
@@ -304,6 +306,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             isWarn: req.query.isWarn,
             timeFrom: req.query.timeFrom || '',
             timeTo: req.query.timeTo || '',
+            scene: req.query.scene || '',
         };
         const list = ctx.provider.getLogs(id, options);
         res.json({ ok: true, data: list });
@@ -398,7 +401,14 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 }
             }
             let error = '';
-            if (Object.hasOwn(body, 'channels')) {
+            if (!Object.hasOwn(body, 'channels') && String(body.channel || '').trim().toLowerCase() === 'smtp') {
+                // SMTP 字段在配置顶层，不走 channels[] 的渠道校验。
+                const cfg = { ...store.getOfflineReminder(), ...body };
+                if (!String(cfg.smtpHost || '').trim() || !String(cfg.smtpUser || '').trim()
+                    || !String(cfg.smtpPass || '').trim() || !String(cfg.recipientEmail || '').trim()) {
+                    error = 'SMTP 邮件需要填写服务器地址、邮箱账号、授权码和收件人邮箱';
+                }
+            } else if (Object.hasOwn(body, 'channels')) {
                 error = channelListError(body.channels);
             } else if (Object.hasOwn(body, 'enabled')) {
                 if (typeof body.enabled !== 'boolean' || !body.channel) {
@@ -421,11 +431,28 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
     // 指定渠道时只测试该渠道，草稿参数不写入配置。
     app.post('/api/settings/offline-reminder/test', async (req: Request, res: Response) => {
         try {
-            const body = req.body || {};
+            const body = (req.body && typeof req.body === 'object') ? req.body : {};
             const saved = store.getOfflineReminder();
+            const cfg = { ...(saved || {}), ...body };
+            // SMTP 是上游新增的单渠道邮件推送，字段在配置顶层而非 channels[] 里；
+            // 显式传 channels[] 时以该列表为准，否则 channel=smtp 时单独走邮件发送。
+            const smtpSelected = !Object.hasOwn(body, 'channels')
+                && String(cfg.channel || '').trim().toLowerCase() === 'smtp';
+            const smtpCfg = {
+                smtpHost: String(cfg.smtpHost || '').trim(),
+                smtpPort: Number.parseInt(cfg.smtpPort, 10) || 465,
+                smtpUser: String(cfg.smtpUser || '').trim(),
+                smtpPass: String(cfg.smtpPass || '').trim(),
+                senderName: String(cfg.senderName || '').trim(),
+                recipientEmail: String(cfg.recipientEmail || '').trim(),
+            };
             const single = ['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(body, key));
-            let targets: OfflineReminderChannel[];
-            if (single) {
+            let targets: OfflineReminderChannel[] = [];
+            if (smtpSelected) {
+                if (!smtpCfg.smtpHost || !smtpCfg.smtpUser || !smtpCfg.smtpPass || !smtpCfg.recipientEmail) {
+                    return res.status(400).json({ ok: false, error: 'SMTP 邮件需要填写服务器地址、邮箱账号、授权码和收件人邮箱' });
+                }
+            } else if (single) {
                 const entry = singlePushChannel(saved, body);
                 const error = pushChannelError(entry, true);
                 if (error) return res.status(400).json({ ok: false, error });
@@ -439,11 +466,24 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 if (!targets.length) return res.status(400).json({ ok: false, error: '请先配置并启用推送渠道' });
             }
 
-            const title = String(body.title ?? saved.title ?? '').trim() || '账号下线提醒';
-            const msg = String(body.msg ?? saved.msg ?? '').trim() || '账号下线';
+            const title = String(cfg.title || '').trim() || '账号下线提醒';
+            const emailContent = String(cfg.emailContent || '').trim();
+            const msg = (smtpSelected && emailContent) ? emailContent : (String(cfg.msg || '').trim() || '账号下线');
             const ts = formatSystemDateTime24();
-            const results = await sendPushChannels(targets, { title: `${title}（测试）`, content: `${msg}\n\n这是一条通知测试消息。\n时间: ${ts}` });
-            if (single) {
+            let results: any[];
+            if (smtpSelected) {
+                const { sendPushooMessage } = require('../../services/push');
+                const ret = await sendPushooMessage({
+                    channel: 'smtp',
+                    ...smtpCfg,
+                    title: `${title}（测试）`,
+                    content: `${msg}\n\n这是一条下线提醒测试消息。\n时间: ${ts}`,
+                });
+                results = [{ ...(ret || {}), channel: 'smtp', ok: !!ret?.ok, msg: ret?.msg || '推送失败：无返回结果' }];
+            } else {
+                results = await sendPushChannels(targets, { title: `${title}（测试）`, content: `${msg}\n\n这是一条通知测试消息。\n时间: ${ts}` });
+            }
+            if (single || smtpSelected) {
                 const [result] = results;
                 return result.ok
                     ? res.json({ ok: true, data: result, message: result.msg })
@@ -626,8 +666,46 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 currency: req.query.currency,
                 limit: req.query.limit,
                 before: req.query.before ? String(req.query.before) : '',
+                reason: req.query.reason ? String(req.query.reason) : '',
+                keyword: req.query.keyword ? String(req.query.keyword) : '',
             });
             res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 货币流水导出 CSV（受 /api 统一鉴权保护；字段与页面明细一致，时间用服务端时区）
+    app.get('/api/currency-ledger/export', (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+        try {
+            const { currencyLedgerCsv } = require('../../services/ledger-export');
+            // 导出不受页面单页上限约束：一次读出该时间范围内最多 MAX_EXPORT_ROWS 条（按分页循环读满）
+            const allEntries: any[] = [];
+            let before = '';
+            let timeZone = '';
+            const MAX_EXPORT_ROWS = 50000;
+            const MAX_PAGES = 100;
+            for (let page = 0; page < MAX_PAGES && allEntries.length < MAX_EXPORT_ROWS; page++) {
+                const data = readLedger(id, {
+                    days: req.query.days,
+                    currency: req.query.currency,
+                    reason: req.query.reason ? String(req.query.reason) : '',
+                    keyword: req.query.keyword ? String(req.query.keyword) : '',
+                    limit: 500,
+                    before,
+                });
+                timeZone = data.timeZone || timeZone;
+                allEntries.push(...data.entries);
+                if (!data.hasMore || !data.nextCursor) break;
+                before = data.nextCursor;
+            }
+            const csv = currencyLedgerCsv({ entries: allEntries, timeZone }, { timeZone });
+            const stamp = formatSystemDateTime24().replace(/[-: ]/g, '').slice(0, 12);
+            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+            res.setHeader('Content-Disposition', `attachment; filename="currency-ledger-${accountKey(id)}-${stamp}.csv"`);
+            res.send(csv);
         } catch (e: any) {
             handleApiError(res, e);
         }
@@ -650,6 +728,38 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             };
             const data = scene === 'ranch' ? readRanchLedger(id, query) : readFarmLedger(id, query);
             res.json({ ok: true, data });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 农作物流水 / 牧场流水导出 CSV（受 /api 统一鉴权保护；scene 决定读哪个账本）
+    app.get('/api/operation-ledger/export', (req: Request, res: Response) => {
+        const id = getAccId(ctx, req);
+        if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
+        const scene = String(req.query.scene || 'farm');
+        if (scene !== 'farm' && scene !== 'ranch') {
+            return res.status(400).json({ ok: false, error: 'scene 只能是 farm 或 ranch' });
+        }
+        try {
+            const { operationLedgerCsv } = require('../../services/ledger-export');
+            const allEntries: any[] = [];
+            let before = '';
+            const MAX_EXPORT_ROWS = 50000;
+            const MAX_PAGES = 100;
+            for (let page = 0; page < MAX_PAGES && allEntries.length < MAX_EXPORT_ROWS; page++) {
+                const data = scene === 'ranch'
+                    ? readRanchLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before })
+                    : readFarmLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before });
+                allEntries.push(...data.entries);
+                if (!data.hasMore || !data.nextCursor) break;
+                before = data.nextCursor;
+            }
+            const csv = operationLedgerCsv({ entries: allEntries }, { type: scene });
+            const stamp = formatSystemDateTime24().replace(/[-: ]/g, '').slice(0, 12);
+            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+            res.setHeader('Content-Disposition', `attachment; filename="${scene}-ledger-${accountKey(id)}-${stamp}.csv"`);
+            res.send(csv);
         } catch (e: any) {
             handleApiError(res, e);
         }

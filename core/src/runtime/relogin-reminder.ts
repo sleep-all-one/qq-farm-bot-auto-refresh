@@ -25,8 +25,27 @@ function createReloginReminderService(options: ReloginReminderOptions) {
         return sec === 0 ? Infinity : sec * 1000;
     }
 
+    // SMTP 是上游新增的单渠道邮件推送，字段在配置顶层而非 channels[] 里；
+    // channel=smtp 时把它作为一个额外目标，与 ours 的多渠道并行发送。
+    function resolveSmtpChannel(cfg: any): { ok: true; smtp: any } | { ok: false; reason: string } | null {
+        if (String(cfg?.channel || '').trim().toLowerCase() !== 'smtp') return null;
+        const smtp = {
+            channel: 'smtp',
+            smtpHost: String(cfg.smtpHost || '').trim(),
+            smtpPort: Number.parseInt(cfg.smtpPort, 10) || 465,
+            smtpUser: String(cfg.smtpUser || '').trim(),
+            smtpPass: String(cfg.smtpPass || '').trim(),
+            senderName: String(cfg.senderName || '').trim(),
+            recipientEmail: String(cfg.recipientEmail || '').trim(),
+        };
+        if (!smtp.smtpHost || !smtp.smtpUser || !smtp.smtpPass || !smtp.recipientEmail) {
+            return { ok: false, reason: 'SMTP 邮件配置不完整' };
+        }
+        return { ok: true, smtp };
+    }
+
     async function sendConfiguredPush(payload: { candidates?: PushNotification[]; title?: string; content?: string; accountId?: string; accountName?: string; logLabel?: string } = {}): Promise<void> {
-        const cfg = store.getOfflineReminder();
+        const cfg = store.getOfflineReminder ? store.getOfflineReminder() : null;
         const enabled = normalizeNotificationTypes(cfg?.notificationTypes);
         // 同一轮仅发送第一条允许的提醒，优先保留原有的合并购买消息。
         const notification = payload.candidates ? payload.candidates.find(item => item && enabled[item.type] === true) : payload;
@@ -39,17 +58,29 @@ function createReloginReminderService(options: ReloginReminderOptions) {
         const logLabel = String(payload.logLabel || '事件提醒').trim() || '事件提醒';
         try {
             const targets = readPushChannels(cfg || {}).filter(entry => entry.enabled);
-            if (!targets.length) {
-                log('错误', '未启用已配置的推送渠道');
+            const smtpChannel = resolveSmtpChannel(cfg);
+            if (smtpChannel?.ok === false) log('错误', smtpChannel.reason);
+            if (!targets.length && !smtpChannel?.ok) {
+                if (!smtpChannel) log('错误', '未启用已配置的推送渠道');
                 return;
             }
             if (!title || !content) {
                 log('错误', '推送标题或内容为空');
                 return;
             }
-            const results = await sendPushChannels(targets, { title, content }, sendPushooMessage);
+            const results: any[] = targets.length
+                ? await sendPushChannels(targets, { title, content }, sendPushooMessage)
+                : [];
+            if (smtpChannel?.ok) {
+                try {
+                    const result = await sendPushooMessage({ ...smtpChannel.smtp, title, content });
+                    results.push({ channel: 'smtp', ok: !!result?.ok, msg: result?.msg || 'unknown' });
+                } catch (e: any) {
+                    results.push({ channel: 'smtp', ok: false, msg: e?.message || String(e) });
+                }
+            }
             for (const result of results) {
-                const suffix = targets.length > 1 ? `（${result.channel}）` : '';
+                const suffix = results.length > 1 ? `（${result.channel}）` : '';
                 if (result.ok) log('系统', `${logLabel}发送成功${suffix}: ${accountName || accountId || title}`);
                 else log('错误', `${logLabel}发送失败${suffix}: ${result.msg}`);
             }
@@ -72,8 +103,11 @@ function createReloginReminderService(options: ReloginReminderOptions) {
 
             if (cfg.notificationTypes?.offline === false) return;
             log('系统', `触发下线提醒: 账号=${accountName || accountId}, 原因=${reason}`, { accountId, accountName, reason });
-            const baseTitle = String(cfg.title || '').trim();
-            const content = String(cfg.msg || '').trim();
+            const baseTitle = String(cfg.title || '账号下线提醒').trim();
+            const channel = String(cfg.channel || '').trim().toLowerCase();
+            const content = (channel === 'smtp' && String(cfg.emailContent || '').trim())
+                ? String(cfg.emailContent).trim()
+                : String(cfg.msg || '账号下线').trim();
             if (!baseTitle || !content) {
                 log('错误', '下线提醒配置不完整');
                 return;
