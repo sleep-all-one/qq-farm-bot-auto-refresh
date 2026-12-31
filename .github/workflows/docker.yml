@@ -24,7 +24,7 @@ jobs:
           git remote add origin https://github.com/muyuewang/qq-farm-bot-404.git
           git sparse-checkout init --cone
           git sparse-checkout set web/public/restaurant-assets core/src/gameConfig/seed_images_named/mutant core/src/utils
-          git fetch -q --depth 1 origin 3f15e4f5b20c7a313d5087bd44f8555ca89ddfdf
+          git fetch -q --depth 1 origin e2e616421c896e6ce355abbc0f85d06f9c3477c1
           git checkout -q FETCH_HEAD
           cd "$GITHUB_WORKSPACE"
           mkdir -p web/public core/src/gameConfig/seed_images_named/mutant
