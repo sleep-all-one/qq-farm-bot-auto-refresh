@@ -28,7 +28,6 @@ import {
     normalizeAutoCodeRefresh,
 } from '../../config/account-config-rules';
 import { normalizeNotificationTypes } from '../../config/notification-types';
-import { PUSHOO_CHANNELS as PUSH_CHANNELS } from '../../config/push-channels';
 export {};
 
 const { DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersion } = require('../../config/config');
@@ -36,6 +35,7 @@ const { getDataFile, ensureDataDir } = require('../../config/runtime-paths');
 const { createConfigStorage } = require('./config-storage');
 const { storageError } = require('../../services/json-db');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
+const { PUSHOO_CHANNELS } = require('../../config/push-channels');
 
 const STORE_FILE: string = getDataFile('store.json');
 const ACCOUNTS_FILE: string = getDataFile('accounts.json');
@@ -45,9 +45,6 @@ const KNOWN_FRIEND_GIDS_DIR: string = getDataFile('known_friend_gids');
 // 别的账号进程只读，避免多进程同时改同一个 JSON 互相覆盖。
 const YISHU_SHARE_KEYS_DIR: string = getDataFile('yishu_share_keys');
 
-// 上游新增 SMTP 邮件渠道；多渠道集合仍以 push-channels 为准，这里补上 smtp。
-const PUSHOO_CHANNELS: Set<string> = new Set([...PUSH_CHANNELS, 'smtp']);
-
 let systemConfigMigrated: boolean = false;
 let accountFallbackConfig: AccountConfig;
 
@@ -55,6 +52,7 @@ const DEFAULT_OFFLINE_REMINDER: OfflineReminder = {
     notificationTypes: normalizeNotificationTypes(),
     channels: [],
     channel: 'webhook',
+    params: {},
     reloginUrlMode: 'none',
     endpoint: '',
     token: '',

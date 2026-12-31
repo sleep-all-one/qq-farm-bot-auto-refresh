@@ -115,6 +115,8 @@ const {
   accountsLoading,
   currentAccountId,
   currentAccountName,
+  accountTransitionStates,
+  accountCooldownUntil,
   userIsAdmin,
   showModal,
   showDeleteConfirm,
@@ -305,6 +307,8 @@ onMounted(async () => {
           :accounts="accounts"
           :accounts-loading="accountsLoading"
           :current-account-id="currentAccountId"
+          :account-transition-states="accountTransitionStates"
+          :account-cooldown-until="accountCooldownUntil"
           :user-is-admin="userIsAdmin"
           :stopped-accounts-count="stoppedAccountsCount"
           :is-add-account-disabled="isAddAccountDisabled"

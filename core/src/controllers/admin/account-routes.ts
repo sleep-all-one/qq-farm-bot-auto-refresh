@@ -1,7 +1,10 @@
 import type { Application, Request, Response } from 'express';
 import type { OfflineReminderChannel } from '../../types/config';
 import type { AdminContext } from './context';
-import { normalizePushChannel, readPushChannels, singlePushChannel } from '../../config/push-channels';
+import {
+    isStaleChannelList, normalizePushChannel, normalizePushParams, PUSHOO_CHANNELS,
+    readPushChannels, singlePushChannel, validatePushChannelConfig,
+} from '../../config/push-channels';
 export {};
 
 /**
@@ -377,6 +380,11 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
+    function entryError(entry: OfflineReminderChannel & { params?: Record<string, string> }, required: boolean): string {
+        if (!PUSHOO_CHANNELS.has(entry.channel)) return '不支持的推送渠道';
+        return (required ? validatePushChannelConfig(entry) : '') || pushChannelError(entry, false);
+    }
+
     function channelListError(entries: unknown): string {
         if (!Array.isArray(entries)) return '推送渠道列表格式无效';
         const seen = new Set<string>();
@@ -385,7 +393,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             const entry = normalizePushChannel(raw);
             if (seen.has(entry.channel)) return '推送渠道重复';
             seen.add(entry.channel);
-            const error = pushChannelError(entry, entry.enabled);
+            const error = entryError(entry, entry.enabled);
             if (error) return error;
         }
         return '';
@@ -401,25 +409,23 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 }
             }
             let error = '';
-            if (!Object.hasOwn(body, 'channels') && String(body.channel || '').trim().toLowerCase() === 'smtp') {
-                // SMTP 字段在配置顶层，不走 channels[] 的渠道校验。
+            if (String(body.channel || '').trim().toLowerCase() === 'smtp') {
+                // SMTP 字段在配置顶层，不走 channels[] 的渠道校验；
+                // 即使回传了 channels[]（与 smtp 并行发送）也要先校验邮件字段。
                 const cfg = { ...store.getOfflineReminder(), ...body };
-                if (!String(cfg.smtpHost || '').trim() || !String(cfg.smtpUser || '').trim()
-                    || !String(cfg.smtpPass || '').trim() || !String(cfg.recipientEmail || '').trim()) {
-                    error = 'SMTP 邮件需要填写服务器地址、邮箱账号、授权码和收件人邮箱';
-                }
-            } else if (Object.hasOwn(body, 'channels')) {
+                error = validatePushChannelConfig({ ...cfg, channel: 'smtp' });
+            } else if (Object.hasOwn(body, 'channels') && !isStaleChannelList(body)) {
                 error = channelListError(body.channels);
             } else if (Object.hasOwn(body, 'enabled')) {
                 if (typeof body.enabled !== 'boolean' || !body.channel) {
                     error = '请指定要修改的渠道和启用状态';
                 } else {
-                    error = pushChannelError(singlePushChannel(store.getOfflineReminder(), body), body.enabled);
+                    error = entryError(singlePushChannel(store.getOfflineReminder(), body), body.enabled);
                 }
-            } else if (['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(body, key))) {
+            } else if (['channel', 'endpoint', 'token', 'secret', 'params'].some(key => Object.hasOwn(body, key))) {
                 const saved = store.getOfflineReminder();
                 const entry = singlePushChannel(saved, body);
-                error = pushChannelError(entry, entry.channel !== saved.channel);
+                error = entryError(entry, entry.channel !== saved.channel);
             }
             if (error) return res.status(400).json({ ok: false, error });
             res.json({ ok: true, data: store.setOfflineReminder(body) });
@@ -435,9 +441,11 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             const saved = store.getOfflineReminder();
             const cfg = { ...(saved || {}), ...body };
             // SMTP 是上游新增的单渠道邮件推送，字段在配置顶层而非 channels[] 里；
-            // 显式传 channels[] 时以该列表为准，否则 channel=smtp 时单独走邮件发送。
-            const smtpSelected = !Object.hasOwn(body, 'channels')
-                && String(cfg.channel || '').trim().toLowerCase() === 'smtp';
+            // 请求显式指定 channel=smtp（Web 表单会回传 channels[]）或未传列表且已存
+            // channel=smtp 时单独走邮件发送；只传 channels[] 时以该列表为准。
+            const smtpSelected = String(body.channel || '').trim().toLowerCase() === 'smtp'
+                || (!Object.hasOwn(body, 'channels')
+                    && String(cfg.channel || '').trim().toLowerCase() === 'smtp');
             const smtpCfg = {
                 smtpHost: String(cfg.smtpHost || '').trim(),
                 smtpPort: Number.parseInt(cfg.smtpPort, 10) || 465,
@@ -446,15 +454,20 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 senderName: String(cfg.senderName || '').trim(),
                 recipientEmail: String(cfg.recipientEmail || '').trim(),
             };
-            const single = ['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(body, key));
+            const params = normalizePushParams(cfg.params);
+            const single = ['channel', 'endpoint', 'token', 'secret', 'params'].some(key => Object.hasOwn(body, key));
             let targets: OfflineReminderChannel[] = [];
             if (smtpSelected) {
-                if (!smtpCfg.smtpHost || !smtpCfg.smtpUser || !smtpCfg.smtpPass || !smtpCfg.recipientEmail) {
-                    return res.status(400).json({ ok: false, error: 'SMTP 邮件需要填写服务器地址、邮箱账号、授权码和收件人邮箱' });
-                }
+                const error = validatePushChannelConfig({ channel: 'smtp', ...smtpCfg });
+                if (error) return res.status(400).json({ ok: false, error });
             } else if (single) {
-                const entry = singlePushChannel(saved, body);
-                const error = pushChannelError(entry, true);
+                // 单渠道草稿的 params 以请求为准；请求没带时用顶层已存 params，
+                // 两者都没有才保留 channels[] 里该渠道已存的 params。
+                const draft = (Object.hasOwn(body, 'params') || Object.keys(params).length)
+                    ? { ...body, params }
+                    : body;
+                const entry = singlePushChannel(saved, draft);
+                const error = entryError(entry, true);
                 if (error) return res.status(400).json({ ok: false, error });
                 targets = [entry];
             } else {

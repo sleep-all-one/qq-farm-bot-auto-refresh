@@ -1,10 +1,14 @@
 import type { GlobalConfig, LoginSettings, OfflineReminder, SystemConfig, UIConfig } from '../../types/config';
 import { normalizeNotificationTypes } from '../../config/notification-types';
-import { isPushChannelConfigured, readPushChannels, singlePushChannel } from '../../config/push-channels';
+import {
+    isPushChannelConfigured, isStaleChannelList, PUSHOO_CHANNELS,
+    readPushChannels, singlePushChannel,
+} from '../../config/push-channels';
 export {};
 
 const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
+const { normalizePushParams } = require('../../config/push-channels');
 
 const sharedState = require('./shared-state');
 
@@ -59,15 +63,22 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
     const emailContent = (src.emailContent !== undefined && src.emailContent !== null)
         ? String(src.emailContent).trim()
         : DEFAULT_OFFLINE_REMINDER.emailContent;
+    const params = normalizePushParams(src.params);
+    const srcChannel = String(src.channel ?? '').trim().toLowerCase();
     return {
         notificationTypes: normalizeNotificationTypes(src.notificationTypes),
         channels,
-        channel: String(src.channel ?? '').trim().toLowerCase() === 'smtp'
+        // smtp 字段在配置顶层，channel 必须原样持久化；其余渠道以首个启用渠道为准，
+        // 无启用渠道时保留已登记的渠道名（含青龙渠道）作为草稿选择，不回退 webhook。
+        channel: srcChannel === 'smtp'
             ? 'smtp'
-            : (primary?.channel ?? DEFAULT_OFFLINE_REMINDER.channel),
-        endpoint: primary?.endpoint ?? '',
-        token: primary?.token ?? '',
-        secret: primary?.secret ?? '',
+            : (primary?.channel ?? (PUSHOO_CHANNELS.has(srcChannel) ? srcChannel : DEFAULT_OFFLINE_REMINDER.channel)),
+        // 青龙渠道的 params 随条目存放在 channels[]，顶层 params 镜像首个启用渠道，
+        // 供单渠道表单与旧的单渠道发送路径读取；无可镜像时保留顶层已存 params。
+        params: primary && Object.keys(primary.params).length ? primary.params : params,
+        endpoint: primary?.endpoint ?? String(src.endpoint ?? '').trim(),
+        token: primary?.token ?? String(src.token ?? '').trim(),
+        secret: primary?.secret ?? String(src.secret ?? '').trim(),
         title,
         msg,
         reloginUrlMode,
@@ -145,19 +156,30 @@ function setOfflineReminder(cfg: Partial<Omit<OfflineReminder, 'notificationType
     enabled?: boolean;
 } = {}): OfflineReminder {
     const current = getOfflineReminder();
-    let channels = cfg.channels ?? current.channels;
-    if (!cfg.channels && cfg.enabled !== undefined) {
+    // 单渠道表单回传的过期 channels[] 不能盖掉刚编辑的 channel/params。
+    const channelsProvided = cfg.channels && !isStaleChannelList(cfg as Record<string, any>)
+        ? cfg.channels
+        : undefined;
+    let channels = channelsProvided ?? current.channels;
+    if (!channelsProvided && cfg.enabled !== undefined) {
         const selected = singlePushChannel(current, cfg);
         const byName = new Map(current.channels.map(entry => [entry.channel, entry]));
-        if (selected.endpoint || selected.token || selected.secret) byName.set(selected.channel, selected);
-        else byName.delete(selected.channel);
+        // ntfy/qywxam 等渠道可以只有 params，启停时不能把条目误删。
+        if (selected.endpoint || selected.token || selected.secret || Object.keys(selected.params).length) {
+            byName.set(selected.channel, selected);
+        } else {
+            byName.delete(selected.channel);
+        }
         channels = [...byName.values()];
-    } else if (!cfg.channels && ['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(cfg, key))) {
+    } else if (!channelsProvided && ['channel', 'endpoint', 'token', 'secret', 'params'].some(key => Object.hasOwn(cfg, key))) {
         const selected = singlePushChannel(current, cfg);
         // 单渠道表单只替换原先选中的渠道，保留 App 另行启用的渠道。
         const configured = isPushChannelConfigured(selected);
+        const existing = current.channels.find(entry => entry.channel === selected.channel) as
+            (typeof selected | undefined);
         const changed = selected.channel !== current.channel || selected.endpoint !== current.endpoint
-            || selected.token !== current.token || selected.secret !== current.secret;
+            || selected.token !== current.token || selected.secret !== current.secret
+            || JSON.stringify(selected.params) !== JSON.stringify(existing?.params ?? {});
         if (changed) {
             channels = current.channels.filter(entry => entry.channel !== selected.channel);
             if (selected.channel !== current.channel && configured) {
@@ -168,6 +190,10 @@ function setOfflineReminder(cfg: Partial<Omit<OfflineReminder, 'notificationType
     }
     const next = normalizeOfflineReminder({
         ...current, ...cfg, channels,
+        // theirs：顶层 params 浅合并，单渠道表单只提交部分 params 时不丢其余参数。
+        params: (cfg.params && typeof cfg.params === 'object')
+            ? { ...current.params, ...cfg.params }
+            : current.params,
         notificationTypes: { ...current.notificationTypes, ...cfg.notificationTypes },
     });
     saveGlobalConfig({ offlineReminder: next });

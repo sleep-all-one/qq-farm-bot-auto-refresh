@@ -232,7 +232,20 @@ function createWorkerManager(options: WorkerManagerOptions) {
         return true;
     }
 
-    function stopWorker(accountId: string): void {
+    const workerOpSeq = new Map<string, number>();
+
+    function nextWorkerOpSeq(accountId: string): number {
+        const key = String(accountId || '');
+        const next = (workerOpSeq.get(key) || 0) + 1;
+        workerOpSeq.set(key, next);
+        return next;
+    }
+
+    function getWorkerOpSeq(accountId: string): number {
+        return workerOpSeq.get(String(accountId || '')) || 0;
+    }
+
+    function requestWorkerStop(accountId: string): void {
         const worker = workers[accountId];
         if (!worker) return;
 
@@ -246,6 +259,14 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 delete workers[accountId];
             }
         });
+    }
+
+    function stopWorker(accountId: string): void {
+        // 即使 worker 已处于 stopping 或不存在，也要递增代际并清理重启回调，
+        // 防止正在等待旧进程退出的 restartWorker 在退出后把已停止的账号重新拉起。
+        nextWorkerOpSeq(accountId);
+        managerScheduler.clear(`restart_fallback_${accountId}`);
+        requestWorkerStop(accountId);
     }
 
     // 先停止本实例的业务工作进程。只有面板显式停止账号才关闭游戏连接。
@@ -275,8 +296,14 @@ function createWorkerManager(options: WorkerManagerOptions) {
         return session ? startWorker(account, session.sessionId) : null;
     }
 
-    async function stopAccountWorker(account: any) {
-        if (!managed) { stopWorker(account.id); return; }
+    async function stopAccountWorker(account: any, options: { forRestart?: boolean } = {}) {
+        // 显式停止同样递增代际、清理重启兜底，防止在途 restart 在停止后把账号拉回；
+        // restartWorker 内部调用时传 forRestart，避免把自己刚登记的代际作废。
+        if (!options.forRestart) {
+            nextWorkerOpSeq(String(account.id));
+            managerScheduler.clear(`restart_fallback_${account.id}`);
+        }
+        if (!managed) { requestWorkerStop(account.id); return; }
         const worker = workers[account.id];
         const key = worker?.accountKey || accountSessionKey(account);
         if (worker) await endWorker(worker, 'stop');
@@ -285,20 +312,33 @@ function createWorkerManager(options: WorkerManagerOptions) {
 
     async function detachAllWorkers() {
         shuttingDown = true;
+        for (const accountId of Object.keys(workers)) {
+            nextWorkerOpSeq(accountId);
+            managerScheduler.clear(`restart_fallback_${accountId}`);
+        }
         await Promise.all(Object.values(workers).map(worker => endWorker(worker, 'detach')));
     }
 
     function restartWorker(account: any, shouldRestart: () => boolean = () => true): void | Promise<void> {
         if (!shouldRestart()) return;
-        if (managed && account) return stopAccountWorker(account).then(() => { if (shouldRestart()) startWorker(account); });
+        if (managed && account) {
+            const seq = nextWorkerOpSeq(String(account.id));
+            managerScheduler.clear(`restart_fallback_${account.id}`);
+            return stopAccountWorker(account, { forRestart: true }).then(() => {
+                if (getWorkerOpSeq(String(account.id)) === seq && shouldRestart()) startWorker(account);
+            });
+        }
         if (!account) return;
         const accountId = account.id;
+        const seq = nextWorkerOpSeq(accountId);
+        managerScheduler.clear(`restart_fallback_${accountId}`);
         const worker = workers[accountId];
         if (!worker) { if (shouldRestart()) startWorker(account); return; }
         const proc = worker.process;
         let started = false;
         const startOnce = () => {
             if (started) return;
+            if (getWorkerOpSeq(accountId) !== seq) return;
             started = true;
             if (!shouldRestart()) return;
             managerScheduler.clear(`restart_fallback_${accountId}`);
@@ -322,9 +362,9 @@ function createWorkerManager(options: WorkerManagerOptions) {
             return;
         }
         proc.once('exit', startOnce);
-        stopWorker(accountId);
+        requestWorkerStop(accountId);
         managerScheduler.setTimeoutTask(`restart_fallback_${accountId}`, 1500, () => {
-            if (started) return;
+            if (started || getWorkerOpSeq(accountId) !== seq) return;
             killIfStale();
             startOnce();
         });

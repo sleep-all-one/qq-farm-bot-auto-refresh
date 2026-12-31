@@ -306,12 +306,16 @@ export interface OfflineReminderChannel {
   endpoint: string;
   token: string;
   secret: string;
+  /** 青龙等渠道的扩展参数（如 Ntfy topic）。 */
+  params?: Record<string, string>;
 }
 
 export interface OfflineReminder {
   notificationTypes: NotificationTypes;
   channels: OfflineReminderChannel[];
   channel: string;
+  /** 新增推送渠道的扩展参数（如 Ntfy topic、PushMe 等）。 */
+  params: Record<string, string>;
   /** 离线提醒是否附加重登录链接：none / qq_link / qr_link。 */
   reloginUrlMode: string;
   endpoint: string;
