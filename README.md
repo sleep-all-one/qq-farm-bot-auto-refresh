@@ -1,6 +1,7 @@
 <!-- 中文更新记录：后续更新请在此处追加最新功能与合并内容。 -->
 ## 最新更新（2026-12-31）
 
+- 继续合并上游 `muyuewang/qq-farm-bot-404` 至 `a1a9a1a8`：完善牧场自动培育闪耀幼崽与极曜图鉴方案（实验室自动化、面板与配置）；修复餐厅「我的任务」暗色主题下文字与进度条对比度。
 - 继续合并上游 `muyuewang/qq-farm-bot-404` 至 `ad62910d`：修复好友/机器人餐厅场景进入被拒时的处理；偷师遇到满位或刚偷过后继续扫描剩余好友，不再提前停下。
 - 合并上游 `muyuewang/qq-farm-bot-404` 至 `e2e61642`：餐厅自动调整在岗员工到合适岗位、按灶台数量合理分配自动雇佣岗位配比；修复兼职工资领取重复报错退避、偷师待缴学费结清、机器人偷师选菜优先级；优化装修保存预览、房间比例朝向与概览/生涯/仓库展示、夜间模式适配。
 - 保留微信自动刷新与多渠道凭据续期、应用宝2、掉线五分钟重登、点券商城、好友/偷菜双静默、独立会话宿主（含餐厅场景 3 判断）与 Docker 镜像构建；餐厅等二进制素材在镜像构建时按上游固定提交拉取。
@@ -468,6 +469,7 @@ pnpm -C core exec tsx ../tools/audit-capture-compatibility.js <capture-dir>
 - [货币流水请求级显式归因与活动文案修复](docs/currency-ledger-attribution-fix.md)
 - [配置存储、迁移与缓存](docs/config-storage.md)
 - [好友牧场总开关持久化修复](docs/ranch-friend-master-persist-fix.md)
+- [自动培育闪耀幼崽与全极曜图鉴方案](docs/ranch-lab-auto-plan.md)
 - [2026-10-22 游戏版本与资源对齐](docs/game-update-20261022.md)
 - [扫码登录后启动窗口误报 500 修复](docs/login-startup-500-fix.md)
 - [iOS Safari 移动端适配与交互修复记录](docs/ios-safari-mobile-fix.md)
