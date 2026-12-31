@@ -4,6 +4,7 @@ const { rpc, inScene, error } = require('./transport');
 const { currentRound, stopOnGatewayYield } = require('./round');
 const { readSnapshot } = require('./state');
 const model = require('./model');
+const { activeStudyTaskTargets } = require('./study-targets');
 const { log, logWarn } = require('../../utils/utils');
 
 /**
@@ -33,6 +34,8 @@ const LABELS: Record<string, string> = {
     trial: '菜品试做',
     revealRecipe: '查看试做配方',
     hire: '雇佣员工',
+    changeStaffJob: '调整员工岗位',
+    rebalanceStaffJobs: '按灶台配比调整员工岗位',
     cleanTrash: '清理餐厅垃圾',
     cleanSocialItems: '清理餐厅社交物品',
     processOrders: '处理餐厅订单',
@@ -40,6 +43,7 @@ const LABELS: Record<string, string> = {
     claimTask: '领取任务奖励',
     dispatchStudy: '派遣偷师',
     recallStudy: '召回偷师',
+    payStudyTuition: '结清偷师学费',
     visitFriend: '查看好友餐厅',
     previewLayout: '预览装修布局',
     saveLayout: '保存装修布局',
@@ -63,6 +67,22 @@ function gidValue(value: any): string {
     const gid = String(value ?? '').trim();
     if (!gid || !/^\d{1,20}$/.test(gid)) throw error('RESTAURANT_INVALID_INPUT', '好友 GID 无效');
     return gid;
+}
+
+function hostTypeValue(value: any): number {
+    const n = Number(value ?? 0);
+    return Number.isSafeInteger(n) && n >= 0 && n <= 10 ? n : 0;
+}
+
+/** 手动查看任务机器人时，即使调用方未显式传 host_type，也从当前餐厅任务识别。 */
+async function resolveVisitHostType(payload: any, gid: string): Promise<number> {
+    if (Object.hasOwn(payload, 'hostType') || Object.hasOwn(payload, 'host_type'))
+        return hostTypeValue(payload.hostType ?? payload.host_type);
+    try {
+        const reply = await rpc('tasks', { global_scene_id: 3 });
+        if (activeStudyTaskTargets(model.mapTasks(reply)).some((target: any) => target.gid === gid)) return 1;
+    } catch { /* 任务读取失败不阻断普通好友查看 */ }
+    return 0;
 }
 
 function mergeRewards(list: any[]): any[] {
@@ -142,6 +162,13 @@ function normalizePlacementUpdates(raw: any, requireInstance = false): any[] {
         }
         return placed;
     });
+}
+
+function optionalLayoutId(payload: any): number {
+    const raw = payload?.layoutId ?? payload?.layout_id;
+    if (raw === undefined || raw === null || raw === '') return 0;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
 function normalizeLayoutChange(payload: any): { change: any, added: number, updated: number, removed: number } {
@@ -424,6 +451,83 @@ async function operate(action: string, input: any = {}): Promise<any> {
             completed = 1;
             break;
         }
+        case 'changeStaffJob': {
+            const staffAuto = require('./auto-staff');
+            const policy = payload[staffAuto.AUTO_STAFF];
+            const staffId = staffAuto.employmentId(payload.employmentId ?? payload.employment_id);
+            if (!staffId) throw error('RESTAURANT_INVALID_INPUT', '员工雇佣编号无效');
+            const job = intValue(payload.job ?? payload.role, '岗位', 1, 3);
+            const before = await staffAuto.verifyStaffJobChange(staffId, job, policy, rpc);
+            const reply = await rpc('changeStaffJob', { employment_id: staffId, job }, true);
+            const updated = staffAuto.confirmStaffJobChange(staffId, job, reply);
+            const name = model.str(updated?.profile?.name) || model.str(before.staff?.profile?.name) || `员工 ${staffId}`;
+            notice = `已将 ${name} 从${model.roleName(before.from)}调整为${model.roleName(job)}`;
+            event = 'restaurant_change_staff_job';
+            completed = 1;
+            break;
+        }
+        case 'rebalanceStaffJobs': {
+            const staffAuto = require('./auto-staff');
+            const policy = payload[staffAuto.AUTO_STAFF];
+            if (policy && policy.gid !== staffAuto.employmentId(require('../../utils/network').getUserState().gid))
+                throw error('RESTAURANT_INVALID_INPUT', '餐厅账号已变化');
+            const rawRoles = payload.roles ?? policy?.roles ?? [1, 2, 3];
+            const roles = [...new Set((Array.isArray(rawRoles) ? rawRoles : []).map(Number).filter((r: number) => [1, 2, 3].includes(r)))];
+            if (!roles.length) throw error('RESTAURANT_INVALID_INPUT', '请至少选择一个岗位');
+
+            const getReply = await rpc('get');
+            const overview = await rpc('employOverview');
+            const mapped = model.mapRestaurant(getReply?.restaurant);
+            if (!getReply?.restaurant || !mapped.info.name) throw error('RESTAURANT_NOT_CREATED', '餐厅尚未创建');
+            const employer = overview?.employer_state;
+            if (!employer || !model.num(employer.max_staffs))
+                throw error('RESTAURANT_EMPLOYEE_UNKNOWN', '员工岗位数据不可用');
+            const snapshot = {
+                exists: true,
+                layout: mapped.layout,
+                employees: mapped.employees,
+                employ: {
+                    capacity: model.num(employer?.max_staffs),
+                    slots: (employer?.quotas || []).map((q: any) => ({
+                        role: model.num(q.job),
+                        roleName: model.roleName(q.job),
+                        count: model.num(q.count),
+                        max: model.num(q.max),
+                        field3: model.num(q.max),
+                    })),
+                },
+            };
+            if (staffAuto.countStoves(snapshot) === null) {
+                notice = '未读取到灶台布局，无法计算岗位配比';
+                break;
+            }
+            const plans = staffAuto.planRoleRebalance(snapshot, roles);
+            if (!plans.length) {
+                notice = '当前员工岗位已符合灶台配比';
+                break;
+            }
+            const details: string[] = [];
+            const failures: string[] = [];
+            for (const plan of plans) {
+                try {
+                    const reply = await rpc('changeStaffJob', { employment_id: plan.employmentId, job: plan.to }, true);
+                    const updated = staffAuto.confirmStaffJobChange(plan.employmentId, plan.to, reply);
+                    const name = model.str(updated?.profile?.name) || plan.name;
+                    details.push(`已将 ${name} 从${model.roleName(plan.from)}调整为${model.roleName(plan.to)}`);
+                    completed += 1;
+                } catch (cause: any) {
+                    const message = String(cause?.message || cause || '');
+                    if (cause?.outcomeUnknown || cause?.name === 'GatewayError' || cause?.code === 'RESTAURANT_STOP'
+                        || message.includes('stage=pending') || stopOnGatewayYield(cause)) throw cause;
+                    failures.push(`${plan.name}：${message || '调整失败'}`);
+                }
+            }
+            if (!completed) throw error('RESTAURANT_STAFF_REBALANCE_FAILED', failures[0] || '员工岗位调整失败');
+            notice = details.length === 1 ? details[0] : `已调整 ${completed} 名员工岗位：${details.join('；')}`;
+            if (failures.length) notice += `；${failures.length} 项失败：${failures.join('；')}`;
+            event = 'restaurant_rebalance_staff';
+            break;
+        }
         case 'cleanTrash': {
             const gidText = String(payload.gid ?? payload.ownerGid ?? payload.owner_gid ?? '').trim();
             if (gidText && !/^\d{1,20}$/.test(gidText)) throw error('RESTAURANT_INVALID_INPUT', '好友 GID 无效');
@@ -527,42 +631,97 @@ async function operate(action: string, input: any = {}): Promise<any> {
             completed = 1;
             break;
         }
+        case 'payStudyTuition':
         case 'recallStudy': {
             const value = payload.dispatchId ?? payload.dispatch_id;
             const dispatchId = String(value ?? '');
             if ((typeof value === 'number' && !Number.isSafeInteger(value)) ||
                 !/^[1-9]\d{0,18}$/.test(dispatchId) || BigInt(dispatchId) > 9223372036854775807n)
                 throw error('RESTAURANT_INVALID_INPUT', '偷师任务编号无效');
-            const reply = await rpc('recallStudy', { dispatch_id: dispatchId }, true);
-            const gain = reply.gain_result || {};
-            const gained = model.num(gain.gained_proficiency);
-            const total = model.num(gain.total_proficiency);
-            try { require('../restaurant-automation').notifyStudyRecalled?.(); } catch { /* 调度通知不影响已完成的手动召回 */ }
-            notice = `已召回偷师任务 #${dispatchId}${gained ? `，获得熟练度 +${gained}（当前 ${total}）` : ''}${gain.proficiency_full ? '，熟练度已满' : ''}`;
-            event = 'restaurant_study_recall';
-            completed = 1;
+
+            const isTuitionDue = (cause: any): boolean => {
+                const code = Number(cause?.code) || Number(String(cause?.message || cause || '').match(/code=(\d+)/)?.[1] || 0);
+                return code === 1054111 || String(cause?.message || cause || '').includes('有待缴学费');
+            };
+            const settleByTuition = async (autoFallback: boolean) => {
+                try {
+                    const listReply = await rpc('studyDispatches');
+                    const match = (listReply?.records || []).find((r: any) => String(r?.dispatch_id ?? '') === dispatchId);
+                    const tuitionItem = match?.tuition;
+                    if (tuitionItem && model.num(tuitionItem.id) === 1004 && model.num(tuitionItem.count) > 0 && payload.allowDiamond !== true) {
+                        throw error('RESTAURANT_DIAMOND_PROTECTED', `结清偷师学费需消耗钻石 ×${model.num(tuitionItem.count)}，请确认后再结清`);
+                    }
+                } catch (cause: any) {
+                    if (cause?.code === 'RESTAURANT_DIAMOND_PROTECTED') throw cause;
+                    // 仅用于前置钻石保护；读取列表失败时不阻断非钻石结清
+                }
+                const payReply = await rpc('payStudyTuition', { dispatch_id: dispatchId }, true);
+                const cost = payReply?.cost && model.num(payReply.cost.id) > 0 && model.num(payReply.cost.count) > 0
+                    ? model.mapItemChanges([payReply.cost])[0] : null;
+                if (cost) costs = [cost];
+                const gain = payReply?.gain_result || {};
+                const gained = model.num(gain.gained_proficiency);
+                const total = model.num(gain.total_proficiency);
+                try { require('./auto-social').clearStudyTuitionBlock?.(dispatchId); } catch { /* 清理阻塞缓存不影响已确认结果 */ }
+                try { require('../restaurant-automation').notifyStudyRecalled?.(); } catch { /* 调度通知不影响已完成的手动结算 */ }
+                notice = `${autoFallback ? '已自动结清待缴学费并结算' : '已结清偷师学费'} #${dispatchId}${cost ? `（消耗 ${cost.name} ×${cost.amount}）` : ''}${gained ? `，获得熟练度 +${gained}（当前 ${total}）` : ''}${gain.proficiency_full ? '，熟练度已满' : ''}`;
+                event = 'restaurant_study_pay_tuition';
+                completed = 1;
+            };
+
+            if (action === 'payStudyTuition') {
+                await settleByTuition(false);
+                break;
+            }
+            try {
+                const reply = await rpc('recallStudy', { dispatch_id: dispatchId }, true);
+                const gain = reply.gain_result || {};
+                const gained = model.num(gain.gained_proficiency);
+                const total = model.num(gain.total_proficiency);
+                try { require('./auto-social').clearStudyTuitionBlock?.(dispatchId); } catch { /* 清理阻塞缓存不影响已确认结果 */ }
+                try { require('../restaurant-automation').notifyStudyRecalled?.(); } catch { /* 调度通知不影响已完成的手动召回 */ }
+                notice = `已召回偷师任务 #${dispatchId}${gained ? `，获得熟练度 +${gained}（当前 ${total}）` : ''}${gain.proficiency_full ? '，熟练度已满' : ''}`;
+                event = 'restaurant_study_recall';
+                completed = 1;
+            } catch (cause: any) {
+                if (!isTuitionDue(cause)) throw cause;
+                await settleByTuition(true);
+            }
             break;
         }
         case 'visitFriend': {
             const gid = gidValue(payload.gid);
-            await rpc('enterFriend', { host_gid: gid, global_scene_id: 3, reason: 2 }, true);
+            const hostType = await resolveVisitHostType(payload, gid);
+            const host = {
+                host_gid: gid,
+                global_scene_id: 3,
+                ...(hostType > 0 ? { host_type: hostType } : {}),
+            };
+            await rpc('enterFriend', { ...host, reason: 2 }, true);
             let viewReply: any = null;
             let candidateReply: any = null;
             let leaveError = '';
             try {
-                viewReply = await rpc('visitorView', { host_gid: gid });
+                viewReply = await rpc('visitorView', {
+                    host_gid: gid,
+                    ...(hostType > 0 ? { host_type: hostType } : {}),
+                });
                 try {
-                    candidateReply = await rpc('studyCandidates', { host_gid: gid });
+                    candidateReply = await rpc('studyCandidates', {
+                        host_gid: gid,
+                        ...(hostType > 0 ? { host_type: hostType } : {}),
+                    });
                 } catch { /* 好友可能未开放偷师或没有可偷菜谱 */ }
             } finally {
                 try {
-                    await rpc('leaveFriend', { host_gid: gid, global_scene_id: 3 }, true);
+                    await rpc('leaveFriend', host, true);
                 } catch (cause: any) {
                     leaveError = String(cause?.message || cause || '离开好友餐厅失败');
                 }
             }
             visit = {
                 gid,
+                hostType,
                 ...model.mapVisitor(viewReply?.restaurant),
                 studyCandidates: model.mapStudyCandidates(candidateReply),
             };
@@ -571,13 +730,51 @@ async function operate(action: string, input: any = {}): Promise<any> {
         }
         case 'previewLayout': {
             const normalized = normalizeLayoutChange(payload);
-            const reply = await rpc('previewLayout', { change: normalized.change }, true);
+            const layoutId = optionalLayoutId(payload);
+            const req: any = { change: normalized.change };
+            if (layoutId > 0) req.layout_id = layoutId;
+            const reply = await rpc('previewLayout', req, true);
             layoutPreview = model.mapLayoutPreview(reply);
             return { status: 'confirmed', layoutPreview, notice: '已计算装修评分与消耗', refreshRequired: false };
         }
         case 'saveLayout': {
             const normalized = normalizeLayoutChange(payload);
-            const reply = await rpc('saveLayout', { change: normalized.change }, true);
+            const layoutId = optionalLayoutId(payload);
+            const req: any = { change: normalized.change };
+            if (layoutId > 0) req.layout_id = layoutId;
+            // 官方 SaveLayout 要求服务端先存在与当前布局版本及本次变更一致的预览记录，
+            // 未预览直接保存或预览过期/版本变更会报「缺少有效预览或版本不匹配，需重新预览后保存」。
+            // 在同一场景会话内先执行一次 PreviewSaveLayout，再提交 SaveLayout。
+            const previewReply = await rpc('previewLayout', req, true);
+            layoutPreview = model.mapLayoutPreview(previewReply);
+            const previewCosts = Array.isArray(layoutPreview?.costs) ? layoutPreview.costs : [];
+            const diamondCost = previewCosts.reduce((sum: number, item: any) => (
+                Number(item?.itemId) === 1004 ? sum + Math.abs(Number(item?.amount || 0)) : sum
+            ), 0);
+            if (diamondCost > 0 && payload.allowDiamond !== true) {
+                throw error('RESTAURANT_DIAMOND_PROTECTED', `本次装修需消耗钻石 ×${diamondCost}，请先预览确认后再保存`);
+            }
+            if (Array.isArray(payload.expectedCosts)) {
+                const expectedMap = new Map<number, number>();
+                for (const item of payload.expectedCosts) {
+                    const id = Number(item?.itemId ?? item?.id ?? 0);
+                    const amount = Math.abs(Number(item?.amount ?? item?.count ?? 0));
+                    if (id > 0) expectedMap.set(id, (expectedMap.get(id) || 0) + amount);
+                }
+                for (const item of previewCosts) {
+                    const id = Number(item?.itemId || 0);
+                    const actual = Math.abs(Number(item?.amount || 0));
+                    const expected = expectedMap.get(id) || 0;
+                    if (id > 0 && actual > expected) {
+                        throw error('RESTAURANT_PRICE_CHANGED', `装修消耗已变化（${item.name} ×${actual}），请重新预览后保存`);
+                    }
+                }
+            }
+            const saveReq: any = { change: normalized.change };
+            if (layoutId > 0) saveReq.layout_id = layoutId;
+            const layoutName = String(payload.name ?? '').trim();
+            if (layoutName) saveReq.name = layoutName;
+            const reply = await rpc('saveLayout', saveReq, true);
             costs = model.mapItemChanges(reply?.costs || []);
             const moved = normalized.updated + normalized.added;
             notice = `装修已保存：${moved} 件家具${normalized.removed ? `，回收 ${normalized.removed} 件` : ''}${costs.length ? `，消耗 ${costText(costs)}` : ''}`;
