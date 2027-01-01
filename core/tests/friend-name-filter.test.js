@@ -55,6 +55,6 @@ test('源码契约：好友列表不再按「小小农夫」过滤', () => {
     const sourcePath = 'core/src/services/friend/visit-strategy.ts';
     const source = fs.readFileSync(path.resolve(__dirname, '../..', sourcePath), 'utf8');
     assert.doesNotMatch(source, /!== ['"]小小农夫['"]/);
-    assert.match(source, /const selfGid: number = getUserState\(\)\.gid/);
+    assert.match(source, /const selfGid: number = state\.gid/);
     assert.match(source, /gid !== selfGid/);
 });

@@ -38,5 +38,6 @@ test('自动偷菜计划、加锁后、批量请求前及逐块重试均检查�
     assert.match(scheduler,/effectiveStealEnabled[^\n]+!inFriendStealQuietHours\(\)/);
     assert.match(scheduler,/const allowSteal[^\n]+!inFriendStealQuietHours\(\)/);
     assert.match(ts,/let stealAllowedNow = stealEnabled && !inFriendStealQuietHours\(\)/);
-    assert.match(ts,/for \(const landId of targetLands\) \{\s*if \(inFriendStealQuietHours\(\)\) break/);
+    assert.match(ts,/runStealWithFallback\([^)]*\(\) => inFriendStealQuietHours\(\)\)/);
+    assert.match(ts,/if \(shouldStop && shouldStop\(\)\) break/);
 });
