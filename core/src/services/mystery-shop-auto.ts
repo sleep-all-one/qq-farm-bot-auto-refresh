@@ -1,4 +1,4 @@
-import type { PushNotification } from '../config/notification-types';
+import type { PushNotificationCandidate } from '../config/notification-types';
 
 const { getAutomation } = require('../models/store');
 const { log, logWarn } = require('../utils/utils');
@@ -181,7 +181,13 @@ async function checkMysteryShopTick(options: {
     getShop?: () => Promise<any>;
     buy?: (npcId: number) => Promise<any>;
     state?: MysteryShopAutoState;
-} = {}): Promise<{ skipped?: boolean; reason?: string; bought?: boolean; push?: { title: string; content: string } | null; notifications?: PushNotification[] }> {
+} = {}): Promise<{
+    skipped?: boolean;
+    reason?: string;
+    bought?: boolean;
+    push?: { title: string; content: string } | null;
+    notifications?: PushNotificationCandidate[];
+}> {
     const automation = (options.getAutomation || getAutomation)() || {};
     const state = options.state || defaultState;
     if (!isMysteryShopWatchEnabled(automation)) {
@@ -249,9 +255,14 @@ async function checkMysteryShopTick(options: {
     }
     commitMysteryShopNotify(state, String(decision.visitKey), flags);
     const push = buildMysteryShopPush(shop, flags)!;
-    const notifications: PushNotification[] = [{ type: flags.purchase ? 'mysteryPurchase' : 'mysteryArrival', ...push }];
+    const notifications: PushNotificationCandidate[] = [
+        { type: flags.purchase ? 'mysteryPurchase' : 'mysteryArrival', ...push },
+    ];
     if (flags.purchase && flags.arrival) {
-        notifications.push({ type: 'mysteryArrival', ...buildMysteryShopPush(shop, { arrival: true, purchase: false, insufficient: false })! });
+        notifications.push({
+            type: 'mysteryArrival',
+            ...buildMysteryShopPush(shop, { arrival: true, purchase: false, insufficient: false })!,
+        });
     }
     return { bought, push, notifications };
 }

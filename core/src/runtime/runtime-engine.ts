@@ -126,6 +126,13 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
             runtimeEvents.emit('worker_log', { entry, accountId, accountName });
             if (onLog) onLog(entry, accountId, accountName);
         },
+        // 不接上游的终局事件重登回调：掉线/被踢统一由五分钟刷新器排程
+        // （scheduleAutoRelogin），避免与上游退避重登双排。canAutoReloginAccount
+        // 供 worker 心跳保活降级判断（不支持自动换码时静默探测不判死）。
+        canAutoReloginAccount: (accountId: string) => {
+            if (!wxRecovery) return false;
+            return wxRecovery.canAutoRelogin(accountId);
+        },
     });
     const dataProvider = createDataProvider({
         workers,
@@ -143,6 +150,10 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         broadcastConfigToWorkers,
         buildConfigSnapshotForAccount,
         broadcastGameConfigReload,
+        // 启停走本地自动刷新器（启动前换码/会话恢复/五分钟重登排程统一管理），
+        // 不接上游 prepareAccountForStart：其启动前换码已被 startAccount 的
+        // issue() 覆盖（含多渠道 refreshCodeForStartup），再接会重复申请一次性
+        // Code 且绕过刷新器的锁与代次保护，失败也失去五分钟重登排程。
         startWorker: autoCodeRefresh.startAccount,
         stopWorker: async (accountRef: any) => {
             const id = String(typeof accountRef === 'object' ? accountRef.id : accountRef);
@@ -153,7 +164,24 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         restartWorker: autoCodeRefresh.restartAccount,
         rescheduleAutoCodeRefresh: autoCodeRefresh.rescheduleAccount,
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
-        onWxCredentialBound: autoCodeRefresh.onCredentialBound,
+        // 手动启停同步上游保活状态（停机暂停保活后手动启动需重新挂载预检）；
+        // stopAccount 内部亦会调用 onManualStop，重复调用为幂等清理。
+        onManualStart: (accountId: string) => wxRecovery?.onManualStart(accountId),
+        onManualStop: (accountId: string) => wxRecovery?.onManualStop(accountId),
+        onAccountDeleted: (accountId: string) => wxRecovery?.forgetAccount(accountId),
+        onWxCredentialBound: (accountId: string) => {
+            // onCredentialBound 内部已 bindCredential 并重置刷新排程，避免重复绑定；
+            // 再广播配置（刷新 autoReloginCapable）并返回上游状态。
+            autoCodeRefresh.onCredentialBound(accountId);
+            broadcastConfigToWorkers(accountId);
+            return wxRecovery?.getStatus(accountId) || null;
+        },
+        onWxReloginConfigChanged: () => {
+            // 不调用上游全量重排：会为已停账号重新挂保活，与停机暂停保活冲突，
+            // 且重登排程统一由五分钟刷新器管理；仅广播 autoReloginCapable 变化。
+            broadcastConfigToWorkers();
+        },
+        getWxRecoveryStatus: (accountId: string) => wxRecovery?.getStatus(accountId) || null,
     });
 
     runtimeEvents.on('log', (entry: any) => {
@@ -167,7 +195,10 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         const targetId = String(targetAccountId || '').trim();
         for (const [accId, worker] of Object.entries(workers)) {
             if (targetId && String(accId) !== targetId) continue;
-            const snapshot = buildConfigSnapshotForAccount(accId);
+            const snapshot = {
+                ...buildConfigSnapshotForAccount(accId),
+                autoReloginCapable: !!(wxRecovery && wxRecovery.canAutoRelogin(accId)),
+            };
             try {
                 (worker as any).process.send({ type: 'config_sync', config: snapshot });
             } catch {

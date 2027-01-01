@@ -1,5 +1,5 @@
 import type { GlobalConfig, LoginSettings, OfflineReminder, SystemConfig, UIConfig } from '../../types/config';
-import { normalizeNotificationTypes } from '../../config/notification-types';
+import type { NotificationTypes } from '../../config/notification-types';
 import {
     isPushChannelConfigured, isStaleChannelList, PUSHOO_CHANNELS,
     readPushChannels, singlePushChannel,
@@ -8,6 +8,7 @@ export {};
 
 const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
+const { normalizeNotificationSettings, resolveNotificationTypes } = require('../../config/notification-types');
 const { normalizePushParams } = require('../../config/push-channels');
 
 const sharedState = require('./shared-state');
@@ -23,6 +24,17 @@ const {
 
 function normalizeOfflineReminder(input: unknown): OfflineReminder {
     const src: Record<string, any> = (input && typeof input === 'object') ? input as Record<string, any> : {};
+    const notificationTypes: NotificationTypes = resolveNotificationTypes(
+        src.notificationTypes,
+        src.notificationTypes && typeof src.notificationTypes === 'object'
+            ? {}
+            : {
+                mysteryArrival: hasLegacyNotificationFlag('mystery_shop_arrival_notify'),
+                mysteryPurchase: hasLegacyNotificationFlag('mystery_shop_purchase_notify'),
+                rareShopPurchase: hasLegacyNotificationFlag('rare_shop_purchase_notify'),
+            },
+    );
+    const notificationSettings = normalizeNotificationSettings(src.notificationSettings);
     let offlineDeleteSec = Number.parseInt(src.offlineDeleteSec, 10);
     if (!Number.isFinite(offlineDeleteSec) || offlineDeleteSec < 0) {
         offlineDeleteSec = DEFAULT_OFFLINE_REMINDER.offlineDeleteSec;
@@ -66,7 +78,10 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
     const params = normalizePushParams(src.params);
     const srcChannel = String(src.channel ?? '').trim().toLowerCase();
     return {
-        notificationTypes: normalizeNotificationTypes(src.notificationTypes),
+        // 上游：notificationTypes 经 resolveNotificationTypes 归一（无此字段时按账号旧开关迁移），
+        // notificationSettings 为运行日报/活动下线提醒设置；本地多渠道 channels[] 一并保留。
+        notificationTypes,
+        notificationSettings,
         channels,
         // smtp 字段在配置顶层，channel 必须原样持久化；其余渠道以首个启用渠道为准，
         // 无启用渠道时保留已登记的渠道名（含青龙渠道）作为草稿选择，不回退 webhook。
@@ -91,6 +106,12 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
         recipientEmail,
         emailContent,
     };
+}
+
+function hasLegacyNotificationFlag(field: string): boolean {
+    const configs = Object.values(globalConfig.accountConfigs || {});
+    const fallback = globalConfig.defaultAccountConfig;
+    return [...configs, fallback].some((cfg: any) => cfg?.automation?.[field] === true);
 }
 
 function saveGlobalConfig(changes: Partial<GlobalConfig> = {}): void {
@@ -151,8 +172,9 @@ function setLoginSettings(cfg: Partial<LoginSettings> | undefined): LoginSetting
     return getLoginSettings();
 }
 
-function setOfflineReminder(cfg: Partial<Omit<OfflineReminder, 'notificationTypes'>> & {
+function setOfflineReminder(cfg: Partial<Omit<OfflineReminder, 'notificationTypes' | 'notificationSettings'>> & {
     notificationTypes?: Partial<OfflineReminder['notificationTypes']>;
+    notificationSettings?: Partial<OfflineReminder['notificationSettings']>;
     enabled?: boolean;
 } = {}): OfflineReminder {
     const current = getOfflineReminder();
@@ -195,6 +217,10 @@ function setOfflineReminder(cfg: Partial<Omit<OfflineReminder, 'notificationType
             ? { ...current.params, ...cfg.params }
             : current.params,
         notificationTypes: { ...current.notificationTypes, ...cfg.notificationTypes },
+        // theirs：notificationSettings 同样浅合并，通知提醒页只提交部分设置时不丢其余项。
+        notificationSettings: (cfg.notificationSettings && typeof cfg.notificationSettings === 'object')
+            ? { ...current.notificationSettings, ...cfg.notificationSettings }
+            : current.notificationSettings,
     });
     saveGlobalConfig({ offlineReminder: next });
     return getOfflineReminder();
@@ -290,6 +316,7 @@ module.exports = {
     setLoginSettings,
     getOfflineReminder,
     setOfflineReminder,
+    normalizeOfflineReminder,
     getSystemConfig,
     setSystemConfig,
 };

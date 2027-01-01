@@ -8,6 +8,8 @@ const { getUserState } = require('../../utils/network');
 const { logWarn } = require('../../utils/utils');
 const { activeStudyTaskTargets, isBotAvatarUrl } = require('./study-targets');
 const { getCachedRestaurantFriends, getRestaurantFriendRoster } = require('./friend-roster');
+const { observeRestaurantBag } = require('../currency-ledger');
+const { observeRestaurantProfile } = require('../stats');
 
 async function optional(label: string, run: () => Promise<any>): Promise<{ ok: boolean, data?: any, error?: string }> {
     try {
@@ -39,6 +41,7 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
     if (!raw || !mapped.info.name) {
         return { exists: false, canCreate: true, view, fetchedAt: Date.now() };
     }
+    observeRestaurantProfile(mapped.info.exp);
     const lastOfflineSettlement = mapped.offlineSettlement
         ? (typeof recordOfflineSettlement === 'function'
             ? (recordOfflineSettlement(raw?.offline_settlement) || (typeof getLastOfflineSettlement === 'function' ? getLastOfflineSettlement() : null))
@@ -75,6 +78,7 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
     const studyResult = needStudy ? await optional('偷师进度', () => rpc('studyDispatches')) : { ok: true, data: null };
     const bagResult = needBag ? await optional('餐厅仓库', () => rpc('bag', { global_scene_id: 3 })) : { ok: true, data: null };
     const bag = bagResult.ok ? model.mapBag(bagResult.data, 3) : { capacity: 0, usedSlots: 0, items: [], virtualItems: [], allItems: [] };
+    if (bagResult.ok) observeRestaurantBag(String(process.env.FARM_ACCOUNT_ID || ''), bag.allItems || []);
     const mallBalances = new Map<number, number>();
     if (needMall) {
         for (const item of bag.allItems || []) {
@@ -84,6 +88,7 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
     }
     const buildResult = needBuild ? await optional('装修仓库', () => rpc('buildInventory')) : { ok: true, data: null };
     const limitResult = needBuild ? await optional('装修上限', () => rpc('furnitureLimits')) : { ok: true, data: null };
+    const decorRewardsResult = needBuild ? await optional('装修等级门槛', () => rpc('decorRewards')) : { ok: true, data: null };
     const learnersResult = view === 'personal' ? await optional('偷师收益', () => rpc('hostLearners')) : { ok: true, data: null };
     const careerResult = view === 'personal'
         ? await optional('餐厅生涯', () => getRestaurantCareerInfo(getUserState().gid))
@@ -261,6 +266,7 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
         ? (studyResult.data?.records || []).filter((d: any) => model.num(d.dispatch_id) > 0).map((d: any) => model.mapStudyDispatch(d, friends))
         : [];
     const limits = limitResult.ok ? model.mapFurnitureLimits(limitResult.data) : [];
+    const decorLevels = decorRewardsResult.ok ? model.mapDecorRewards(decorRewardsResult.data) : [];
     const hostLearners = learnersResult.ok ? model.mapHostLearners(learnersResult.data) : [];
 
     const state: any = {
@@ -320,6 +326,7 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
         build: buildResult.ok ? model.mapBuildInventory(buildResult.data) : { owned: [], items: [], categories: ['全部', '基础设施', '摆件', '墙饰', '地毯'] },
         buildError: buildResult.ok ? '' : buildResult.error,
         furnitureLimits: limits,
+        decorLevels,
         hostLearners,
         hostTuition: learnersResult.ok ? model.mapHostTuition(learnersResult.data) : { earned: null, cap: null },
         hostLearnerError: learnersResult.ok ? '' : learnersResult.error,
@@ -375,6 +382,7 @@ async function getRestaurantBagLive(): Promise<any> {
             }
         } catch { /* 全量背包失败时退回餐厅仓库自身数量 */ }
         const mapped = model.mapBag(bagReply, 3, amounts);
+        observeRestaurantBag(String(process.env.FARM_ACCOUNT_ID || ''), mapped.allItems || []);
         for (const item of mapped.allItems || []) {
             if (amounts.has(item.itemId)) item.realCount = amounts.get(item.itemId);
         }
@@ -456,4 +464,17 @@ async function getRestaurantTasksLive(): Promise<any> {
     });
 }
 
-module.exports = { getState, readSnapshot, getRestaurantFriendsLive, getRestaurantCareerLive, getRestaurantBagLive, getRestaurantTasksLive, resetOfflineSettlementCache };
+let activitySummaryCache: { at: number; data: any } | null = null;
+
+/** 通知调度用的轻量餐厅活动读取：只取开业大吉/爆单计划的起止时间，缓存 5 分钟。 */
+async function getRestaurantActivitySummary(): Promise<any> {
+    if (activitySummaryCache && Date.now() - activitySummaryCache.at < 30 * 60 * 1000) return activitySummaryCache.data;
+    const data = await inScene(async () => {
+        const reply = await rpc('activityList', { game_scene_id: 3 });
+        return model.mapRestaurantActivities(reply);
+    });
+    activitySummaryCache = { at: Date.now(), data };
+    return data;
+}
+
+module.exports = { getState, readSnapshot, getRestaurantFriendsLive, getRestaurantCareerLive, getRestaurantBagLive, getRestaurantTasksLive, getRestaurantActivitySummary, resetOfflineSettlementCache };

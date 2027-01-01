@@ -70,6 +70,8 @@ interface WorkerManagerOptions {
     scheduleAutoRelogin?: (accountId: string, reason: string) => boolean;
     onStatusSync?: (accountId: string, status: any, accountName?: string) => void;
     onWorkerLog?: (entry: any, accountId: string, accountName?: string) => void;
+    onTerminalEvent?: (accountId: string, kind: 'kickout' | 'ws_400' | 'disconnect', payload: any) => void;
+    canAutoReloginAccount?: (accountId: string) => boolean;
 }
 
 function createWorkerManager(options: WorkerManagerOptions) {
@@ -94,6 +96,8 @@ function createWorkerManager(options: WorkerManagerOptions) {
         scheduleAutoRelogin,
         onStatusSync,
         onWorkerLog,
+        onTerminalEvent,
+        canAutoReloginAccount,
     } = options;
     const managerScheduler = createScheduler('worker_manager');
     const useThreadRuntime = runtimeMode === 'thread' && !(processRef as any).pkg && typeof WorkerThread === 'function';
@@ -178,12 +182,16 @@ function createWorkerManager(options: WorkerManagerOptions) {
         };
 
         const initialConfigSnapshot = buildConfigSnapshotForAccount(account.id);
+        const autoReloginCapable = typeof canAutoReloginAccount === 'function'
+            ? !!canAutoReloginAccount(String(account.id || ''))
+            : (String(account.platform || '').trim().toLowerCase() === 'qq' ? false : undefined);
         child.send({
             type: 'start',
             config: {
                 code: sessionId ? undefined : account.code,
                 accountId: String(account.id), accountKey: accountSessionKey(account), sessionId,
                 platform: account.platform,
+                autoReloginCapable,
                 systemTimeZone: initialConfigSnapshot.systemTimeZone,
                 systemServerUrl: initialConfigSnapshot.systemServerUrl,
                 systemClientVersion: initialConfigSnapshot.systemClientVersion,
@@ -506,6 +514,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 accountName: worker.name,
                 reason: `kickout:${reason}`,
                 offlineMs: 0,
+                detail: String(reason),
             });
             addAccountLog('kickout_stop', `账号 ${worker.name} 被踢下线，已自动停止`, accountId, worker.name, { reason, reasonCode, diagnostics });
             stopWorker(accountId);
@@ -539,6 +548,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 accountName: worker.name,
                 reason: `disconnect:${source}:${phase}:${code}`,
                 offlineMs: 0,
+                detail: reason,
             });
             addAccountLog(
                 'disconnect_stop',
@@ -606,11 +616,15 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 friendCount: saved.length,
             });
         } else if (msg.type === 'push_notify') {
-            if (!Array.isArray(msg.candidates) || typeof sendConfiguredPush !== 'function') return;
+            const candidates = Array.isArray(msg.candidates)
+                ? msg.candidates
+                : (msg.title && msg.content ? [{ title: msg.title, content: msg.content }] : []);
+            if (!candidates.length || typeof sendConfiguredPush !== 'function') return;
             Promise.resolve(sendConfiguredPush({
-                candidates: msg.candidates,
-                accountId,
-                accountName: worker.name,
+                candidates,
+                accountId: msg.global === true ? '' : accountId,
+                accountName: msg.global === true ? '' : worker.name,
+                ...(msg.logLabel ? { logLabel: String(msg.logLabel) } : {}),
             })).catch((e: any) => {
                 log('错误', `事件提醒发送异常: ${e && e.message ? e.message : e}`);
             });

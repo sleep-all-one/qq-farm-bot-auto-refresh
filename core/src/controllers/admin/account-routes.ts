@@ -13,7 +13,7 @@ export {};
 
 const store = require('../../models/store');
 const { readLedger } = require('../../services/currency-ledger');
-const { readFarmLedger, readRanchLedger } = require('../../services/operation-ledger');
+const { readFarmLedger, readRanchLedger, readRestaurantLedger } = require('../../services/operation-ledger');
 const { peekCredentialTicket, consumeCredentialTicket } = require('./wx-login-routes');
 const { pushChannelError, sendPushChannels } = require('../../services/push');
 const { addOrUpdateAccount, deleteAccount } = store;
@@ -428,7 +428,12 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 error = entryError(entry, entry.channel !== saved.channel);
             }
             if (error) return res.status(400).json({ ok: false, error });
-            res.json({ ok: true, data: store.setOfflineReminder(body) });
+            const data = store.setOfflineReminder(body);
+            // 推送配置是全局配置，保存后需要同步给运行中的 Worker（商人到货巡查等判断）。
+            try {
+                ctx.provider?.broadcastConfig?.('');
+            } catch { /* Worker 同步失败不影响配置落盘 */ }
+            res.json({ ok: true, data });
         } catch (e: any) {
             handleApiError(res, e);
         }
@@ -677,6 +682,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             const data = readLedger(id, {
                 days: req.query.days,
                 currency: req.query.currency,
+                scope: req.query.scope ? String(req.query.scope) : '',
                 limit: req.query.limit,
                 before: req.query.before ? String(req.query.before) : '',
                 reason: req.query.reason ? String(req.query.reason) : '',
@@ -704,6 +710,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 const data = readLedger(id, {
                     days: req.query.days,
                     currency: req.query.currency,
+                    scope: req.query.scope ? String(req.query.scope) : '',
                     reason: req.query.reason ? String(req.query.reason) : '',
                     keyword: req.query.keyword ? String(req.query.keyword) : '',
                     limit: 500,
@@ -729,8 +736,8 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         const id = getAccId(ctx, req);
         if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
         const scene = String(req.query.scene || 'farm');
-        if (scene !== 'farm' && scene !== 'ranch') {
-            return res.status(400).json({ ok: false, error: 'scene 只能是 farm 或 ranch' });
+        if (scene !== 'farm' && scene !== 'ranch' && scene !== 'restaurant') {
+            return res.status(400).json({ ok: false, error: 'scene 只能是 farm、ranch 或 restaurant' });
         }
         try {
             const query = {
@@ -739,7 +746,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 limit: req.query.limit,
                 before: req.query.before ? String(req.query.before) : '',
             };
-            const data = scene === 'ranch' ? readRanchLedger(id, query) : readFarmLedger(id, query);
+            const data = scene === 'restaurant' ? readRestaurantLedger(id, query) : scene === 'ranch' ? readRanchLedger(id, query) : readFarmLedger(id, query);
             res.json({ ok: true, data });
         } catch (e: any) {
             handleApiError(res, e);
@@ -751,8 +758,8 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         const id = getAccId(ctx, req);
         if (!id) return res.status(400).json({ ok: false, error: 'Missing x-account-id' });
         const scene = String(req.query.scene || 'farm');
-        if (scene !== 'farm' && scene !== 'ranch') {
-            return res.status(400).json({ ok: false, error: 'scene 只能是 farm 或 ranch' });
+        if (scene !== 'farm' && scene !== 'ranch' && scene !== 'restaurant') {
+            return res.status(400).json({ ok: false, error: 'scene 只能是 farm、ranch 或 restaurant' });
         }
         try {
             const { operationLedgerCsv } = require('../../services/ledger-export');
@@ -761,9 +768,11 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             const MAX_EXPORT_ROWS = 50000;
             const MAX_PAGES = 100;
             for (let page = 0; page < MAX_PAGES && allEntries.length < MAX_EXPORT_ROWS; page++) {
-                const data = scene === 'ranch'
-                    ? readRanchLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before })
-                    : readFarmLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before });
+                const data = scene === 'restaurant'
+                    ? readRestaurantLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before })
+                    : scene === 'ranch'
+                        ? readRanchLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before })
+                        : readFarmLedger(id, { days: req.query.days, op: req.query.op ? String(req.query.op) : '', limit: 500, before });
                 allEntries.push(...data.entries);
                 if (!data.hasMore || !data.nextCursor) break;
                 before = data.nextCursor;
