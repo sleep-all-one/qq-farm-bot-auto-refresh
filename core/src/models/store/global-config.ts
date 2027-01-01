@@ -9,7 +9,7 @@ export {};
 const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
 const { normalizeNotificationSettings, resolveNotificationTypes } = require('../../config/notification-types');
-const { normalizePushParams } = require('../../config/push-channels');
+const { normalizePushFormat, normalizePushParams } = require('../../config/push-channels');
 
 const sharedState = require('./shared-state');
 
@@ -41,6 +41,15 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
     }
     const channels = readPushChannels(src);
     const primary = channels.find(entry => entry.enabled);
+    const srcChannel = String(src.channel ?? '').trim().toLowerCase();
+    // smtp 字段在配置顶层，channel 必须原样持久化；其余渠道以首个启用渠道为准，
+    // 无启用渠道时保留已登记的渠道名（含青龙渠道）作为草稿选择，不回退 webhook。
+    const channel = srcChannel === 'smtp'
+        ? 'smtp'
+        : (primary?.channel ?? (PUSHOO_CHANNELS.has(srcChannel) ? srcChannel : DEFAULT_OFFLINE_REMINDER.channel));
+    // 上游推送格式按顶层/主渠道归一（该渠道不支持的格式回退纯文本）；
+    // 多渠道并行发送时再按各渠道支持情况逐个归一，不支持的渠道只发纯文本。
+    const pushFormat = normalizePushFormat(channel, src.pushFormat);
     const title = (src.title !== undefined && src.title !== null)
         ? String(src.title).trim()
         : DEFAULT_OFFLINE_REMINDER.title;
@@ -76,18 +85,14 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
         ? String(src.emailContent).trim()
         : DEFAULT_OFFLINE_REMINDER.emailContent;
     const params = normalizePushParams(src.params);
-    const srcChannel = String(src.channel ?? '').trim().toLowerCase();
     return {
         // 上游：notificationTypes 经 resolveNotificationTypes 归一（无此字段时按账号旧开关迁移），
         // notificationSettings 为运行日报/活动下线提醒设置；本地多渠道 channels[] 一并保留。
         notificationTypes,
         notificationSettings,
         channels,
-        // smtp 字段在配置顶层，channel 必须原样持久化；其余渠道以首个启用渠道为准，
-        // 无启用渠道时保留已登记的渠道名（含青龙渠道）作为草稿选择，不回退 webhook。
-        channel: srcChannel === 'smtp'
-            ? 'smtp'
-            : (primary?.channel ?? (PUSHOO_CHANNELS.has(srcChannel) ? srcChannel : DEFAULT_OFFLINE_REMINDER.channel)),
+        channel,
+        pushFormat,
         // 青龙渠道的 params 随条目存放在 channels[]，顶层 params 镜像首个启用渠道，
         // 供单渠道表单与旧的单渠道发送路径读取；无可镜像时保留顶层已存 params。
         params: primary && Object.keys(primary.params).length ? primary.params : params,

@@ -1,6 +1,7 @@
 import type { RanchAutomationConfig } from '../config/ranch-automation';
 import type { MysteryShopBuyType, MysteryShopSeedTier } from '../config/mystery-shop-policy';
 import type { NotificationSettings, NotificationTypes } from '../config/notification-types';
+import type { PushMessageFormat } from '../config/push-channels';
 export {};
 export type PlantingStrategy =
   | 'preferred'
@@ -214,6 +215,8 @@ export interface AutomationConfig extends RanchAutomationConfig {
   restaurant_auto_patrol: boolean;
   restaurant_auto_mooch: boolean;
   restaurant_auto_place_items: boolean;
+  /** 餐厅桌子、椅子、灶台等设施与皮肤达到等级且美食金币足够时自动升级（仅用美食金币、不花钻石） */
+  restaurant_auto_upgrade_facilities: boolean;
   /**
    * 巡田自动务农时跳过清理农场里已放置的互动道具（烟花 / 小兔子 / 大葱 / 青蛙）。
    * 关掉自动清理后，这些道具会留在场上等农场主手动点燃，方便和朋友互动；
@@ -323,6 +326,7 @@ export interface OfflineReminder {
   channels: OfflineReminderChannel[];
   notificationSettings: NotificationSettings;
   channel: string;
+  pushFormat: PushMessageFormat;
   /** 新增推送渠道的扩展参数（如 Ntfy topic、PushMe 等）。 */
   params: Record<string, string>;
   /** 离线提醒是否附加重登录链接：none / qq_link / qr_link。 */

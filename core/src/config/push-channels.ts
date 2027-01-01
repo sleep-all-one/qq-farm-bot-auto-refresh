@@ -3,8 +3,9 @@ import type { OfflineReminder, OfflineReminderChannel } from '../types/config';
 /**
  * 推送渠道集合与配置归一化（ours 多渠道 + theirs 青龙渠道并集）。
  * - ours：channels[] 多渠道并行、旧单渠道配置迁移、钉钉 token 拼 Webhook。
- * - theirs：青龙新增渠道（gotify/ntfy/.../meowpush）及其 params 扩展参数校验，
- *   以及 smtp 邮件渠道登记。
+ * - theirs：青龙新增渠道（gotify/ntfy/.../meowpush）及其 params 扩展参数校验、
+ *   smtp 邮件渠道登记，以及推送正文格式（纯文本/Markdown/HTML/卡片）与各渠道支持表。
+ * 格式是全局一份（OfflineReminder.pushFormat），多渠道发送时按各渠道支持情况逐个归一。
  * smtp 的字段（smtpHost/smtpUser/...）在配置顶层而非 channels[] 里，
  * 因此 readPushChannels 不把 smtp 放进多渠道列表，发送方按 cfg.channel==='smtp' 单独处理。
  */
@@ -19,6 +20,68 @@ export const PUSHOO_CHANNELS = new Set([
 
 /** 多渠道条目：比 OfflineReminderChannel 多带青龙渠道的 params 扩展参数。 */
 export type PushChannelEntry = OfflineReminderChannel & { params: Record<string, string> };
+
+/** 推送正文格式：默认纯文本，Markdown/HTML 失败可降级回纯文本。 */
+export type PushMessageFormat = 'text' | 'markdown' | 'html' | 'card';
+
+export const DEFAULT_PUSH_FORMAT: PushMessageFormat = 'text';
+
+/** 各渠道原生支持的正文格式；未登记的渠道一律只发纯文本。 */
+export const PUSH_CHANNEL_FORMATS: Record<string, PushMessageFormat[]> = {
+    smtp: ['text', 'html'],
+    webhook: ['text', 'markdown', 'html'],
+    qmsg: ['text'],
+    serverchan: ['text', 'markdown'],
+    pushplus: ['text', 'markdown', 'html'],
+    pushplushxtrip: ['text', 'html'],
+    dingtalk: ['text', 'markdown', 'card'],
+    // 企业微信模板卡片强制要求带跳转 URL，这里按“不主动放链接”的要求不开放卡片。
+    wecom: ['text', 'markdown'],
+    bark: ['text', 'markdown'],
+    gocqhttp: ['text'],
+    onebot: ['text'],
+    atri: ['text'],
+    pushdeer: ['text', 'markdown'],
+    igot: ['text'],
+    telegram: ['text', 'markdown', 'html'],
+    feishu: ['text', 'card'],
+    ifttt: ['text'],
+    wecombot: ['text', 'markdown'],
+    discord: ['text', 'markdown', 'card'],
+    wxpusher: ['text', 'markdown', 'html'],
+    meow: ['text', 'html'],
+    gotify: ['text', 'markdown'],
+    ntfy: ['text', 'markdown'],
+    pushme: ['text', 'markdown', 'html'],
+    wxpusherspt: ['text', 'markdown', 'html'],
+    wpush: ['text', 'markdown', 'html'],
+    opush: ['text', 'markdown'],
+    openilink: ['text'],
+    synologychat: ['text', 'markdown'],
+    weplusbot: ['text', 'html'],
+    aibotk: ['text'],
+    chronocat: ['text', 'markdown'],
+    qywxam: ['text', 'markdown'],
+    meowpush: ['text'],
+};
+
+const PUSH_MESSAGE_FORMATS = new Set<PushMessageFormat>(['text', 'markdown', 'html', 'card']);
+
+export function getPushChannelFormats(channel: unknown): PushMessageFormat[] {
+    const key = String(channel || '').trim().toLowerCase();
+    const formats = PUSH_CHANNEL_FORMATS[key];
+    return formats ? [...formats] : [DEFAULT_PUSH_FORMAT];
+}
+
+export function normalizePushFormat(channel: unknown, value: unknown): PushMessageFormat {
+    const formats = getPushChannelFormats(channel);
+    const normalized = String(value ?? '').trim().toLowerCase() as PushMessageFormat;
+    return formats.includes(normalized) ? normalized : DEFAULT_PUSH_FORMAT;
+}
+
+export function isPushMessageFormat(value: unknown): value is PushMessageFormat {
+    return typeof value === 'string' && PUSH_MESSAGE_FORMATS.has(value as PushMessageFormat);
+}
 
 export function normalizePushParams(input: unknown): Record<string, string> {
     const src: Record<string, any> = (input && typeof input === 'object' && !Array.isArray(input)) ? input as Record<string, any> : {};

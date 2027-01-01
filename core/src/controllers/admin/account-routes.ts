@@ -2,7 +2,7 @@ import type { Application, Request, Response } from 'express';
 import type { OfflineReminderChannel } from '../../types/config';
 import type { AdminContext } from './context';
 import {
-    isStaleChannelList, normalizePushChannel, normalizePushParams, PUSHOO_CHANNELS,
+    isStaleChannelList, normalizePushChannel, normalizePushFormat, normalizePushParams, PUSHOO_CHANNELS,
     readPushChannels, singlePushChannel, validatePushChannelConfig,
 } from '../../config/push-channels';
 export {};
@@ -493,21 +493,25 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 const { sendPushooMessage } = require('../../services/push');
                 const ret = await sendPushooMessage({
                     channel: 'smtp',
+                    format: normalizePushFormat('smtp', cfg.pushFormat),
                     ...smtpCfg,
                     title: `${title}（测试）`,
                     content: `${msg}\n\n这是一条下线提醒测试消息。\n时间: ${ts}`,
                 });
                 results = [{ ...(ret || {}), channel: 'smtp', ok: !!ret?.ok, msg: ret?.msg || '推送失败：无返回结果' }];
             } else {
-                results = await sendPushChannels(targets, { title: `${title}（测试）`, content: `${msg}\n\n这是一条通知测试消息。\n时间: ${ts}` });
+                results = await sendPushChannels(targets, { title: `${title}（测试）`, content: `${msg}\n\n这是一条通知测试消息。\n时间: ${ts}`, format: cfg.pushFormat });
             }
             if (single || smtpSelected) {
                 const [result] = results;
+                const message = result.fallbackUsed
+                    ? `推送成功（${result.requestedFormat === 'markdown' ? 'Markdown' : 'HTML'} 发送失败，已回退纯文本）`
+                    : result.msg;
                 return result.ok
-                    ? res.json({ ok: true, data: result, message: result.msg })
+                    ? res.json({ ok: true, data: result, message })
                     : res.status(400).json({ ok: false, error: result.msg, data: result });
             }
-            const data = results.map(({ channel, ok, msg }) => ({ channel, ok, msg }));
+            const data = results.map(({ channel, ok, msg, fallbackUsed, requestedFormat }) => ({ channel, ok, msg, fallbackUsed, requestedFormat }));
             const sent = data.filter(result => result.ok).length;
             if (!sent) return res.status(400).json({ ok: false, error: data.map(r => `${r.channel}: ${r.msg}`).join('；'), data });
             return res.json({ ok: true, message: `测试完成，${sent}/${data.length} 个渠道成功`, data });

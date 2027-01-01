@@ -63,7 +63,13 @@ function mountAuthRoutes(app: Application, ctx: AdminContext): void {
         const result = adminStore.changePassword(String(oldPassword), String(newPassword));
         if (result.ok) {
             ctx.tokens.clear();
-            ctx.io?.disconnectSockets(true);
+            // 改密后断开所有已连接的 Socket.IO 会话，迫使各端重新登录
+            // （与 fork 原 disconnectSockets(true) 等价，逐个断开兼容测试替身）。
+            if (ctx.io) {
+                for (const socket of ctx.io.sockets.sockets.values()) {
+                    socket.disconnect(true);
+                }
+            }
         }
         return res.json(result);
     });

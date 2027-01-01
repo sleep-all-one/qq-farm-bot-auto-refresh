@@ -3,7 +3,7 @@ import { readPushChannels } from '../config/push-channels';
 const { sendPushChannels } = require('../services/push');
 
 const { normalizeNotificationTypes } = require('../config/notification-types');
-const { normalizePushParams, validatePushChannelConfig } = require('../config/push-channels');
+const { normalizePushFormat, normalizePushParams, validatePushChannelConfig } = require('../config/push-channels');
 const { claimNotificationDedupeKey } = require('../services/notification-dedupe');
 const { formatSystemDateTime24 } = require('../utils/utils');
 
@@ -110,6 +110,7 @@ function createReloginReminderService(options: ReloginReminderOptions) {
         senderName: string;
         recipientEmail: string;
         params: Record<string, string>;
+        pushFormat: string;
     } | { ok: false; channel: string; reason: string } | null {
         if (!cfg) return null;
 
@@ -137,7 +138,21 @@ function createReloginReminderService(options: ReloginReminderOptions) {
             recipientEmail,
         });
         if (validationError) return { ok: false, channel, reason: validationError };
-        return { ok: true, channel, endpoint, token, secret, smtpHost, smtpPort, smtpUser, smtpPass, senderName, recipientEmail, params };
+        return {
+            ok: true,
+            channel,
+            pushFormat: normalizePushFormat(channel, cfg.pushFormat),
+            endpoint,
+            token,
+            secret,
+            smtpHost,
+            smtpPort,
+            smtpUser,
+            smtpPass,
+            senderName,
+            recipientEmail,
+            params,
+        };
     }
 
     // 上游：按全局通知类型挑选第一条允许发送的候选，未知类型直接跳过；
@@ -198,13 +213,21 @@ function createReloginReminderService(options: ReloginReminderOptions) {
                     log('错误', '推送标题或内容为空');
                     return;
                 }
+                // 全局推送格式发往全部目标，sendPushooMessage 会按各渠道支持情况归一
+                // （不支持 Markdown/HTML/卡片的渠道自动只发纯文本，失败再回退纯文本）。
+                const pushFormat = (channelCfg && channelCfg.ok) ? channelCfg.pushFormat : cfg?.pushFormat;
                 const results: any[] = targets.length
-                    ? await sendPushChannels(targets, { title, content }, sendPushooMessage)
+                    ? await sendPushChannels(targets, { title, content, format: pushFormat }, sendPushooMessage)
                     : [];
                 if (smtpChannel?.ok) {
                     try {
-                        const result = await sendPushooMessage({ ...smtpChannel.smtp, title, content });
-                        results.push({ channel: 'smtp', ok: !!result?.ok, msg: result?.msg || 'unknown' });
+                        const result = await sendPushooMessage({
+                            ...smtpChannel.smtp,
+                            format: normalizePushFormat('smtp', cfg?.pushFormat),
+                            title,
+                            content,
+                        });
+                        results.push({ channel: 'smtp', ok: !!result?.ok, msg: result?.msg || 'unknown', fallbackUsed: !!result?.fallbackUsed });
                     } catch (e: any) {
                         results.push({ channel: 'smtp', ok: false, msg: e?.message || String(e) });
                     }
@@ -223,17 +246,19 @@ function createReloginReminderService(options: ReloginReminderOptions) {
                             senderName: channelCfg.senderName,
                             recipientEmail: channelCfg.recipientEmail,
                             params: channelCfg.params,
+                            format: channelCfg.pushFormat,
                             title,
                             content,
                         });
-                        results.push({ channel: channelCfg.channel, ok: !!result?.ok, msg: result?.msg || 'unknown' });
+                        results.push({ channel: channelCfg.channel, ok: !!result?.ok, msg: result?.msg || 'unknown', fallbackUsed: !!result?.fallbackUsed });
                     } catch (e: any) {
                         results.push({ channel: channelCfg.channel, ok: false, msg: e?.message || String(e) });
                     }
                 }
                 for (const result of results) {
                     const suffix = results.length > 1 ? `（${result.channel}）` : '';
-                    if (result.ok) log('系统', `${logLabel}发送成功${suffix}: ${accountName || accountId || title}`);
+                    const fallbackHint = result.fallbackUsed ? '（目标格式发送失败，已回退纯文本）' : '';
+                    if (result.ok) log('系统', `${logLabel}发送成功${suffix}${fallbackHint}: ${accountName || accountId || title}`);
                     else log('错误', `${logLabel}发送失败${suffix}: ${result.msg}`);
                 }
             } catch (e: any) {
