@@ -185,7 +185,9 @@ export interface NotificationTypesConfig {
   mysteryArrival: boolean
   mysteryPurchase: boolean
   rareShopPurchase: boolean
-  [key: string]: boolean
+  restaurant_staff_hired?: boolean
+  restaurant_staff_blocked?: boolean
+  [key: string]: boolean | undefined
 }
 
 export interface NotificationSettingsConfig {
@@ -266,6 +268,8 @@ function createDefaultOfflineReminder(): OfflineConfig {
       mysteryArrival: false,
       mysteryPurchase: false,
       rareShopPurchase: false,
+      restaurant_staff_hired: false,
+      restaurant_staff_blocked: false,
     },
     notificationSettings: {
       dailyReportTime: '20:00',
