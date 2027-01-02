@@ -23,12 +23,13 @@ jobs:
           git init -q
           git remote add origin https://github.com/muyuewang/qq-farm-bot-404.git
           git sparse-checkout init --cone
-          git sparse-checkout set web/public/restaurant-assets core/src/gameConfig/seed_images_named/mutant core/src/utils
-          git fetch -q --depth 1 origin 05f3ba50a7720e17a16234a76fea0f071a489d7f
+          git sparse-checkout set web/public/restaurant-assets web/public/ranch-assets core/src/gameConfig/seed_images_named/mutant core/src/utils
+          git fetch -q --depth 1 origin 5f00b6fdd1811f685232a471e7c0d96329648959
           git checkout -q FETCH_HEAD
           cd "$GITHUB_WORKSPACE"
           mkdir -p web/public core/src/gameConfig/seed_images_named/mutant
           cp -a /tmp/upstream404/web/public/restaurant-assets web/public/
+          cp -a /tmp/upstream404/web/public/ranch-assets web/public/
           cp -a /tmp/upstream404/core/src/gameConfig/seed_images_named/mutant/snowSkin.png core/src/gameConfig/seed_images_named/mutant/
           cp -a /tmp/upstream404/core/src/utils/tsdk*.wasm core/src/utils/
       - uses: docker/setup-buildx-action@v3
