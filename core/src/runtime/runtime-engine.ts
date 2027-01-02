@@ -10,6 +10,7 @@ const { createDataProvider } = require('./data-provider');
 const { createReloginReminderService } = require('./relogin-reminder');
 const { createRuntimeState } = require('./runtime-state');
 const { createSceneLogStore } = require('./scene-log-store');
+const { createAltStealCoordinator } = require('./alt-steal-coordinator');
 const { createWorkerManager } = require('./worker-manager');
 const { createWxKickoutRecoveryService } = require('./wx-kickout-recovery');
 const { WxLoginService } = require('../services/wx-login/service');
@@ -98,6 +99,12 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
             isRunning: (id: string) => !!workers[id] && !workers[id].stopping && !workers[id].terminalHandled }),
     });
 
+    const altStealCoordinator = createAltStealCoordinator({
+        workers,
+        getAccountConfig: (accountId: string) => store.getConfigSnapshot(accountId),
+        log,
+    });
+
     const { startWorker, stopWorker, restartWorker, callWorkerApi, startAccountWorker, resumeAccountWorker, stopAccountWorker, detachAllWorkers: detachManagedWorkers } = createWorkerManager({
         fork,
         WorkerThread: Worker,
@@ -133,6 +140,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
             if (!wxRecovery) return false;
             return wxRecovery.canAutoRelogin(accountId);
         },
+        altStealCoordinator,
     });
     const dataProvider = createDataProvider({
         workers,
@@ -269,6 +277,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
     }
 
     function shutdown(): void {
+        altStealCoordinator.shutdown();
         stopAllAccounts();
     }
 

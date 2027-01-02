@@ -52,6 +52,38 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
+    // API: 导出账号自动化配置（严格脱敏，不包含任何登录凭据或身份标识）
+    app.get('/api/accounts/config-export', (req: Request, res: Response) => {
+        try {
+            const rawScope = String(req.query.scope || 'all').trim().toLowerCase();
+            const scope = rawScope === 'stopped' ? 'stopped' : 'all';
+            const rawAccounts = getAccountList(ctx);
+            const filtered = scope === 'stopped'
+                ? rawAccounts.filter((acc: any) => !(acc && acc.running))
+                : rawAccounts;
+            const accounts = filtered.map((acc: any) => {
+                const id = String((acc && acc.id) || '');
+                return {
+                    id,
+                    name: String((acc && (acc.name || acc.nick)) || id),
+                    platform: String((acc && acc.platform) || 'qq'),
+                    running: !!(acc && acc.running),
+                    config: store.getAccountConfigSnapshot(id),
+                };
+            });
+            res.json({
+                ok: true,
+                data: {
+                    version: 1,
+                    exportedAt: new Date().toISOString(),
+                    accounts,
+                },
+            });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
     // API: 更新账号备注（兼容旧接口）
     app.post('/api/account/remark', (req: Request, res: Response) => {
         try {
@@ -191,6 +223,35 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                     ctx.provider.addAccountLog(action, String(error?.message || error), savedAccountId, accountName);
                 }
             };
+            // 新建账号时尝试自动恢复 30 天内归档的自动化配置（在启动 worker 之前生效）。
+            let configRestored = false;
+            let configRestoredBy: 'identity' | 'name' | '' = '';
+            if (!isUpdate && savedAccountId) {
+                try {
+                    const restored = store.restoreArchivedAccountConfig({
+                        platform: payload.platform,
+                        gid: saveIntent.identity.gid || payload.gid,
+                        openid: saveIntent.identity.openid || payload.openid,
+                        uin: saveIntent.identity.uin || payload.uin || payload.qq,
+                        name: payload.name,
+                    });
+                    if (restored && restored.config) {
+                        store.setAccountConfigSnapshot(savedAccountId, restored.config, true);
+                        configRestored = true;
+                        configRestoredBy = restored.matchedBy;
+                        if (ctx.provider.addAccountLog) {
+                            ctx.provider.addAccountLog(
+                                'config_restore',
+                                `自动恢复归档配置（${restored.matchedBy === 'identity' ? '身份匹配' : '同名回退'}）`,
+                                savedAccountId,
+                                accountName
+                            );
+                        }
+                    }
+                } catch (e: any) {
+                    reportFailure('config_restore_failed', new Error(`自动恢复归档配置失败: ${e?.message || String(e)}`));
+                }
+            }
             // 微信扫码产生的长凭据只在后端交接；前端拿到的仍只有一次性 Code。
             let credentialStatus: any = null;
             try {
@@ -228,6 +289,8 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 relogin: saveIntent.match === 'identity',
                 matchedAccountId: saveIntent.match === 'identity' ? savedAccountId : '',
                 wxAutoReconnectReady: !!credentialStatus || !!(payload.wxid && payload.loginBuffer),
+                configRestored,
+                ...(configRestored ? { configRestoredBy } : {}),
             });
         } catch (e: any) {
             handleApiError(res, e);
@@ -240,8 +303,20 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
 
             const before = ctx.provider.getAccounts();
             const target = findAccountByRef(before.accounts || [], req.params.id);
+            let openid = String((target && target.openid) || '').trim();
+            if (!openid && resolvedId) {
+                try {
+                    const { wxCredentialStore } = require('../../services/wx-login/credential-store');
+                    openid = String(wxCredentialStore.get(resolvedId)?.openid || '').trim();
+                } catch {
+                    openid = '';
+                }
+            }
             await ctx.provider.stopAccount(resolvedId);
-            const data = deleteAccount(resolvedId);
+            const data = deleteAccount(resolvedId, { openid });
+            if (typeof ctx.provider.onWxAccountDeleted === 'function') {
+                ctx.provider.onWxAccountDeleted(resolvedId);
+            }
             if (ctx.provider.addAccountLog) {
                 ctx.provider.addAccountLog('delete', `删除账号: ${(target && target.name) || req.params.id}`, resolvedId, target ? target.name : '');
             }
@@ -351,7 +426,35 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         }
 
         try {
-            const data = await ctx.provider.saveSettings(id, req.body || {});
+            const rawBody = (req.body && typeof req.body === 'object') ? { ...req.body } : {};
+            const hasMainId = Object.hasOwn(rawBody, 'altBindMainAccountId');
+            const currentMainId = typeof store.getAltBindMainAccountId === 'function'
+                ? store.getAltBindMainAccountId(id)
+                : '';
+            const targetMainId = hasMainId ? String(rawBody.altBindMainAccountId ?? '').trim() : currentMainId;
+            if (hasMainId) {
+                rawBody.altBindMainAccountId = targetMainId;
+            }
+            if (targetMainId) {
+                if (targetMainId === String(id)) {
+                    return res.status(400).json({ ok: false, error: '不能将账号绑定为自己的大号' });
+                }
+                // 沿 altBindMainAccountId 向上追溯检测循环绑定链（如 A->B->A 或 A->B->C->A）。
+                const visited = new Set<string>([String(id)]);
+                let cursor = targetMainId;
+                while (cursor) {
+                    if (visited.has(cursor)) {
+                        return res.status(400).json({ ok: false, error: '不能形成循环绑定关系' });
+                    }
+                    visited.add(cursor);
+                    cursor = typeof store.getAltBindMainAccountId === 'function'
+                        ? store.getAltBindMainAccountId(cursor)
+                        : '';
+                }
+            } else if (hasMainId || Object.hasOwn(rawBody, 'altWaitStealEnabled')) {
+                rawBody.altWaitStealEnabled = false;
+            }
+            const data = await ctx.provider.saveSettings(id, rawBody);
             const unconfirmed = data && data.status === 'unconfirmed';
             res.status(unconfirmed ? 202 : 200).json({
                 ok: !unconfirmed,
@@ -409,7 +512,9 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
                 }
             }
             let error = '';
-            if (String(body.channel || '').trim().toLowerCase() === 'smtp') {
+            if (String(body.channel || '').trim().toLowerCase() === 'none') {
+                // 未配置推送渠道：静默保存，不校验渠道完整性。
+            } else if (String(body.channel || '').trim().toLowerCase() === 'smtp') {
                 // SMTP 字段在配置顶层，不走 channels[] 的渠道校验；
                 // 即使回传了 channels[]（与 smtp 并行发送）也要先校验邮件字段。
                 const cfg = { ...store.getOfflineReminder(), ...body };
@@ -448,6 +553,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             // SMTP 是上游新增的单渠道邮件推送，字段在配置顶层而非 channels[] 里；
             // 请求显式指定 channel=smtp（Web 表单会回传 channels[]）或未传列表且已存
             // channel=smtp 时单独走邮件发送；只传 channels[] 时以该列表为准。
+            if (String(cfg.channel || '').trim().toLowerCase() === 'none' && !Object.hasOwn(body, 'channels')) return res.status(400).json({ ok: false, error: '请先选择并配置推送渠道' });
             const smtpSelected = String(body.channel || '').trim().toLowerCase() === 'smtp'
                 || (!Object.hasOwn(body, 'channels')
                     && String(cfg.channel || '').trim().toLowerCase() === 'smtp');
@@ -552,11 +658,14 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             const autoAcceptHarvestStealEnabled = id && (typeof store.getAutoAcceptHarvestStealEnabled === 'function') ? store.getAutoAcceptHarvestStealEnabled(id) : true;
             const autoAcceptHarvestStealHarvest = id && (typeof store.getAutoAcceptHarvestStealHarvest === 'function') ? store.getAutoAcceptHarvestStealHarvest(id) : 8;
             const autoAcceptHarvestStealSteal = id && (typeof store.getAutoAcceptHarvestStealSteal === 'function') ? store.getAutoAcceptHarvestStealSteal(id) : 1;
+            const altBindMainAccountId = id && (typeof store.getAltBindMainAccountId === 'function') ? store.getAltBindMainAccountId(id) : '';
+            const altWaitStealEnabled = id && (typeof store.isAltWaitStealEnabled === 'function') ? store.isAltWaitStealEnabled(id) : false;
+            const altWaitStealTimeoutMinutes = id && (typeof store.getAltWaitStealTimeoutMinutes === 'function') ? store.getAltWaitStealTimeoutMinutes(id) : 15;
             const ui = store.getUI();
             const offlineReminder = store.getOfflineReminder
                 ? store.getOfflineReminder()
-                : { channel: 'webhook', endpoint: '', token: '', secret: '', title: '账号下线提醒', msg: '账号下线', offlineDeleteSec: 0 };
-            res.json({ ok: true, data: { ...accountConfig, intervals, strategy, preferredSeed, friendQuietHours, automation, autoCodeRefresh, emailClaimHour, stealDelaySeconds, stealBlacklist, stealMatureDelayMinutes, plantOrderRandom, plantDelaySeconds, fertilizerBuyOrganicCount, fertilizerBuyOrganicThresholdHours, fertilizerBuyNormalCount, fertilizerBuyNormalThresholdHours, fertilizerBuyCheckIntervalMinutes, bagSeedPriority, bagSeedMultiLandReservationEnabled, bagSeedLandTypes, bagSeedFallbackStrategy, autoAcceptFriendMinLevel, autoAcceptRequireOwnLevel, autoAcceptHarvestStealEnabled, autoAcceptHarvestStealHarvest, autoAcceptHarvestStealSteal, ui, offlineReminder } });
+                : { channel: 'none', endpoint: '', token: '', secret: '', title: '账号下线提醒', msg: '账号下线', offlineDeleteSec: 0 };
+            res.json({ ok: true, data: { ...accountConfig, intervals, strategy, preferredSeed, friendQuietHours, automation, autoCodeRefresh, emailClaimHour, stealDelaySeconds, stealBlacklist, stealMatureDelayMinutes, plantOrderRandom, plantDelaySeconds, fertilizerBuyOrganicCount, fertilizerBuyOrganicThresholdHours, fertilizerBuyNormalCount, fertilizerBuyNormalThresholdHours, fertilizerBuyCheckIntervalMinutes, bagSeedPriority, bagSeedMultiLandReservationEnabled, bagSeedLandTypes, bagSeedFallbackStrategy, autoAcceptFriendMinLevel, autoAcceptRequireOwnLevel, autoAcceptHarvestStealEnabled, autoAcceptHarvestStealHarvest, autoAcceptHarvestStealSteal, altBindMainAccountId, altWaitStealEnabled, altWaitStealTimeoutMinutes, ui, offlineReminder } });
         } catch (e: any) {
             handleApiError(res, e);
         }

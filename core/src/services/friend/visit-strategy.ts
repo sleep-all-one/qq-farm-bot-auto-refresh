@@ -738,7 +738,7 @@ export interface StealRunResult {
  * 合并保留 ours 语义：好友关系失效错误始终上抛（由外层统一移除/拉黑，不被降级重试吞掉）；
  * `shouldStop` 供自动巡查在逐块重试时复核偷菜静默时段，命中即停手（手动偷取不传、不受限）。
  */
-async function runStealWithFallback(
+export async function runStealWithFallback(
     friendGid: number,
     landIds: number[],
     plantIdByLand: Map<number, number> | null = null,

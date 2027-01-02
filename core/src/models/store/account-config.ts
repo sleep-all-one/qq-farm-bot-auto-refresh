@@ -20,6 +20,8 @@ const {
     normalizeAutoAcceptFriendMinLevel,
     normalizeAutoAcceptHarvestStealHarvest,
     normalizeAutoAcceptHarvestStealSteal,
+    normalizeAltBindMainAccountId,
+    normalizeAltWaitStealTimeoutMinutes,
 } = sharedState;
 
 function cloneBagSeedLandTypes(input: Record<string, FertilizerLandType[]> | undefined): Record<string, FertilizerLandType[]> {
@@ -112,6 +114,9 @@ function getConfigSnapshot(accountId?: unknown): AccountConfig & { ui: typeof gl
         autoAcceptHarvestStealEnabled: !!cfg.autoAcceptHarvestStealEnabled,
         autoAcceptHarvestStealHarvest: cfg.autoAcceptHarvestStealHarvest,
         autoAcceptHarvestStealSteal: cfg.autoAcceptHarvestStealSteal,
+        altBindMainAccountId: normalizeAltBindMainAccountId(cfg.altBindMainAccountId, ''),
+        altWaitStealEnabled: normalizeAltBindMainAccountId(cfg.altBindMainAccountId, '') ? !!cfg.altWaitStealEnabled : false,
+        altWaitStealTimeoutMinutes: normalizeAltWaitStealTimeoutMinutes(cfg.altWaitStealTimeoutMinutes),
         ui: { ...globalConfig.ui },
     } as any;
 }
@@ -411,6 +416,19 @@ function getAutoAcceptHarvestStealSteal(accountId?: unknown): number {
     return normalizeAutoAcceptHarvestStealSteal(getAccountConfigSnapshot(accountId).autoAcceptHarvestStealSteal);
 }
 
+function getAltBindMainAccountId(accountId?: unknown): string {
+    return normalizeAltBindMainAccountId(getAccountConfigSnapshot(accountId).altBindMainAccountId, '');
+}
+
+function isAltWaitStealEnabled(accountId?: unknown): boolean {
+    const cfg = getAccountConfigSnapshot(accountId);
+    return !!(normalizeAltBindMainAccountId(cfg.altBindMainAccountId, '') && cfg.altWaitStealEnabled);
+}
+
+function getAltWaitStealTimeoutMinutes(accountId?: unknown): number {
+    return normalizeAltWaitStealTimeoutMinutes(getAccountConfigSnapshot(accountId).altWaitStealTimeoutMinutes);
+}
+
 function getPlantBlacklist(accountId?: unknown): number[] {
     return [...(getAccountConfigSnapshot(accountId).plantBlacklist || [])];
 }
@@ -477,6 +495,9 @@ module.exports = {
     getAutoAcceptHarvestStealEnabled,
     getAutoAcceptHarvestStealHarvest,
     getAutoAcceptHarvestStealSteal,
+    getAltBindMainAccountId,
+    isAltWaitStealEnabled,
+    getAltWaitStealTimeoutMinutes,
     getPlantBlacklist,
     setPlantBlacklist,
     getDefaultAccountConfig,

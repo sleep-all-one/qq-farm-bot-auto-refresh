@@ -72,6 +72,12 @@ interface WorkerManagerOptions {
     onWorkerLog?: (entry: any, accountId: string, accountName?: string) => void;
     onTerminalEvent?: (accountId: string, kind: 'kickout' | 'ws_400' | 'disconnect', payload: any) => void;
     canAutoReloginAccount?: (accountId: string) => boolean;
+    altStealCoordinator?: {
+        handleAltHarvestReady: (altAccountId: string, payload: any) => any;
+        handleWorkerReady?: (accountId: string) => any;
+        handleAltStealDone: (mainAccountId: string, payload: any) => any;
+        handleWorkerUnavailable: (accountId: string) => any;
+    };
 }
 
 function createWorkerManager(options: WorkerManagerOptions) {
@@ -98,6 +104,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         onWorkerLog,
         onTerminalEvent,
         canAutoReloginAccount,
+        altStealCoordinator,
     } = options;
     const managerScheduler = createScheduler('worker_manager');
     const useThreadRuntime = runtimeMode === 'thread' && !(processRef as any).pkg && typeof WorkerThread === 'function';
@@ -237,6 +244,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 delete workers[account.id];
                 if (!current.stopping) scheduleAutoRelogin?.(String(account.id), `worker_exit:${code}`);
             }
+            altStealCoordinator?.handleWorkerUnavailable(String(account.id || ''));
         });
         return true;
     }
@@ -276,6 +284,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         nextWorkerOpSeq(accountId);
         managerScheduler.clear(`restart_fallback_${accountId}`);
         requestWorkerStop(accountId);
+        altStealCoordinator?.handleWorkerUnavailable(String(accountId || ''));
     }
 
     // 先停止本实例的业务工作进程。只有面板显式停止账号才关闭游戏连接。
@@ -436,6 +445,9 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 worker.disconnectedSince = 0;
                 worker.autoDeleteTriggered = false;
                 worker.wsError = null;
+                if (Number(worker.status?.status?.gid) > 0) {
+                    altStealCoordinator?.handleWorkerReady?.(accountId);
+                }
             } else if (!worker.stopping) {
                 const now = Date.now();
                 if (!worker.disconnectedSince) worker.disconnectedSince = now;
@@ -639,6 +651,10 @@ function createWorkerManager(options: WorkerManagerOptions) {
                     config: buildConfigSnapshotForAccount(accountId),
                 });
             }
+        } else if (msg.type === 'alt_harvest_ready') {
+            altStealCoordinator?.handleAltHarvestReady(accountId, msg);
+        } else if (msg.type === 'alt_steal_done') {
+            altStealCoordinator?.handleAltStealDone(accountId, msg);
         }
     }
 

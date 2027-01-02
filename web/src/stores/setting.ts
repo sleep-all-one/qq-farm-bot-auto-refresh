@@ -257,6 +257,12 @@ export interface SettingsState {
   stealMatureDelayMinutes: number
   /** 不偷的好友 gid 名单（只读展示，供摘要显示人数；写入走名单端点）。 */
   stealBlacklist: number[]
+  /** 绑定的大号账号 ID（空字符串表示未绑定）。 */
+  altBindMainAccountId: string
+  /** 成熟后等待大号偷取再自动收获。 */
+  altWaitStealEnabled: boolean
+  /** 等待大号偷取的最大时长（分钟，1–240）。 */
+  altWaitStealTimeoutMinutes: number
 }
 
 function createDefaultOfflineReminder(): OfflineConfig {
@@ -344,6 +350,9 @@ export const useSettingStore = defineStore('setting', () => {
     stealDelaySeconds: 0,
     stealMatureDelayMinutes: 0,
     stealBlacklist: [],
+    altBindMainAccountId: '',
+    altWaitStealEnabled: false,
+    altWaitStealTimeoutMinutes: 15,
   })
   const loading = ref(false)
   let fetchRequestId = 0
@@ -379,16 +388,21 @@ export const useSettingStore = defineStore('setting', () => {
       stealDelaySeconds: 0,
       stealMatureDelayMinutes: 0,
       stealBlacklist: [],
+      altBindMainAccountId: '',
+      altWaitStealEnabled: false,
+      altWaitStealTimeoutMinutes: 15,
     }
     loading.value = false
   }
 
-  async function fetchSettings(accountId: string) {
+  async function fetchSettings(accountId: string, options?: { silent?: boolean }) {
     if (!accountId)
       return
     const requestedId = String(accountId)
     const requestId = ++fetchRequestId
-    loading.value = true
+    const silent = options?.silent === true
+    if (!silent)
+      loading.value = true
     try {
       const { data } = await api.get('/api/settings', {
         headers: { 'x-account-id': accountId },
@@ -417,13 +431,16 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.stealDelaySeconds = d.stealDelaySeconds ?? 0
         settings.value.stealMatureDelayMinutes = d.stealMatureDelayMinutes ?? 0
         settings.value.stealBlacklist = Array.isArray(d.stealBlacklist) ? d.stealBlacklist : []
+        settings.value.altBindMainAccountId = typeof d.altBindMainAccountId === 'string' ? d.altBindMainAccountId : ''
+        settings.value.altWaitStealEnabled = d.altWaitStealEnabled === true
+        settings.value.altWaitStealTimeoutMinutes = d.altWaitStealTimeoutMinutes ?? 15
         settings.value.bagSeedPriority = d.bagSeedPriority ?? []
         settings.value.bagSeedKnownIds = d.bagSeedKnownIds ?? []
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
       }
     }
     finally {
-      if (requestId === fetchRequestId)
+      if (!silent && requestId === fetchRequestId)
         loading.value = false
     }
   }
@@ -431,62 +448,54 @@ export const useSettingStore = defineStore('setting', () => {
   async function saveSettings(accountId: string, newSettings: any) {
     if (!accountId)
       return { ok: false, error: '未选择账号' }
-    loading.value = true
-    try {
-      const settingsPayload = {
-        automation: newSettings.automation,
-        plantingStrategy: newSettings.plantingStrategy,
-        prioritize2x2Crops: newSettings.prioritize2x2Crops === true,
-        prioritizeGrowthTasks: newSettings.prioritizeGrowthTasks === true,
-        bagSeedPriority: newSettings.bagSeedPriority ?? [],
-        bagSeedKnownIds: newSettings.bagSeedKnownIds ?? [],
-        bagSeedFallbackStrategy: newSettings.bagSeedFallbackStrategy ?? 'level',
-        autoAcceptFriendMinLevel: newSettings.autoAcceptFriendMinLevel ?? 0,
-        intervals: newSettings.intervals,
-        friendQuietHours: newSettings.friendQuietHours,
-        friendStealQuietHours: newSettings.friendStealQuietHours,
-        fertilizerBuyOrganicCount: newSettings.fertilizerBuyOrganicCount ?? 10,
-        fertilizerBuyOrganicThresholdHours: newSettings.fertilizerBuyOrganicThresholdHours ?? 10,
-        fertilizerBuyNormalCount: newSettings.fertilizerBuyNormalCount ?? 10,
-        fertilizerBuyNormalThresholdHours: newSettings.fertilizerBuyNormalThresholdHours ?? 10,
-        fertilizerBuyCheckIntervalMinutes: newSettings.fertilizerBuyCheckIntervalMinutes ?? 30,
-        goldenBugKeepCount: newSettings.goldenBugKeepCount ?? 0,
-        goldenBugRoundLimit: newSettings.goldenBugRoundLimit ?? 24,
-        stealDelaySeconds: newSettings.stealDelaySeconds ?? 0,
-        stealMatureDelayMinutes: newSettings.stealMatureDelayMinutes ?? 0,
-      }
-
-      const { data: saveResult } = await api.post('/api/settings/save', settingsPayload, {
-        headers: { 'x-account-id': accountId },
-      })
-      // worker 尚未确认应用时后端返回 202 / ok:false / unconfirmed:true，
-      // 不能当成保存成功，否则 UI 会提示已生效但配置其实还没落地。
-      const unconfirmed = saveResult?.unconfirmed === true || saveResult?.status === 'unconfirmed'
-
-      await fetchSettings(accountId)
-      if (unconfirmed) {
-        return { ok: false, error: saveResult?.error || '配置已提交，等待后台确认后生效', unconfirmed: true }
-      }
-      return { ok: true }
+    // 保存使用独立的 saving 状态，不再置位页面级 loading，避免触发 v-if="loading" 卸载整页并把滚动条重置回顶部。
+    const settingsPayload = {
+      automation: newSettings.automation,
+      plantingStrategy: newSettings.plantingStrategy,
+      prioritize2x2Crops: newSettings.prioritize2x2Crops === true,
+      prioritizeGrowthTasks: newSettings.prioritizeGrowthTasks === true,
+      bagSeedPriority: newSettings.bagSeedPriority ?? [],
+      bagSeedKnownIds: newSettings.bagSeedKnownIds ?? [],
+      bagSeedFallbackStrategy: newSettings.bagSeedFallbackStrategy ?? 'level',
+      autoAcceptFriendMinLevel: newSettings.autoAcceptFriendMinLevel ?? 0,
+      intervals: newSettings.intervals,
+      friendQuietHours: newSettings.friendQuietHours,
+      friendStealQuietHours: newSettings.friendStealQuietHours,
+      fertilizerBuyOrganicCount: newSettings.fertilizerBuyOrganicCount ?? 10,
+      fertilizerBuyOrganicThresholdHours: newSettings.fertilizerBuyOrganicThresholdHours ?? 10,
+      fertilizerBuyNormalCount: newSettings.fertilizerBuyNormalCount ?? 10,
+      fertilizerBuyNormalThresholdHours: newSettings.fertilizerBuyNormalThresholdHours ?? 10,
+      fertilizerBuyCheckIntervalMinutes: newSettings.fertilizerBuyCheckIntervalMinutes ?? 30,
+      goldenBugKeepCount: newSettings.goldenBugKeepCount ?? 0,
+      goldenBugRoundLimit: newSettings.goldenBugRoundLimit ?? 24,
+      stealDelaySeconds: newSettings.stealDelaySeconds ?? 0,
+      stealMatureDelayMinutes: newSettings.stealMatureDelayMinutes ?? 0,
+      altBindMainAccountId: typeof newSettings.altBindMainAccountId === 'string' ? newSettings.altBindMainAccountId : '',
+      altWaitStealEnabled: newSettings.altWaitStealEnabled === true,
+      altWaitStealTimeoutMinutes: newSettings.altWaitStealTimeoutMinutes ?? 15,
     }
-    finally {
-      loading.value = false
+
+    const { data: saveResult } = await api.post('/api/settings/save', settingsPayload, {
+      headers: { 'x-account-id': accountId },
+    })
+    // worker 尚未确认应用时后端返回 202 / ok:false / unconfirmed:true，
+    // 不能当成保存成功，否则 UI 会提示已生效但配置其实还没落地。
+    const unconfirmed = saveResult?.unconfirmed === true || saveResult?.status === 'unconfirmed'
+
+    await fetchSettings(accountId, { silent: true })
+    if (unconfirmed) {
+      return { ok: false, error: saveResult?.error || '配置已提交，等待后台确认后生效', unconfirmed: true }
     }
+    return { ok: true }
   }
 
   async function saveOfflineConfig(config: OfflineConfigSavePayload) {
-    loading.value = true
-    try {
-      const { data } = await api.post('/api/settings/offline-reminder', config)
-      if (data && data.ok) {
-        settings.value.offlineReminder = normalizeOfflineReminder(data.data || config)
-        return { ok: true }
-      }
-      return { ok: false, error: '保存失败' }
+    const { data } = await api.post('/api/settings/offline-reminder', config)
+    if (data && data.ok) {
+      settings.value.offlineReminder = normalizeOfflineReminder(data.data || config)
+      return { ok: true }
     }
-    finally {
-      loading.value = false
-    }
+    return { ok: false, error: '保存失败' }
   }
 
   return {

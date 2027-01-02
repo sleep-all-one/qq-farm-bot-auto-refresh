@@ -3,7 +3,7 @@ import { readPushChannels } from '../config/push-channels';
 const { sendPushChannels } = require('../services/push');
 
 const { normalizeNotificationTypes } = require('../config/notification-types');
-const { normalizePushFormat, normalizePushParams, validatePushChannelConfig } = require('../config/push-channels');
+const { isPushChannelUnconfigured, normalizePushFormat, normalizePushParams, validatePushChannelConfig } = require('../config/push-channels');
 const { claimNotificationDedupeKey } = require('../services/notification-dedupe');
 const { formatSystemDateTime24 } = require('../utils/utils');
 
@@ -52,6 +52,13 @@ function createReloginReminderService(options: ReloginReminderOptions) {
     // 避免日报、活动提醒、账号事件等同一时刻触发时挤在一起触发推送渠道限流/风控。
     let sendQueue: Promise<any> = Promise.resolve();
     let nextAllowedSendAt = 0;
+    let loggedUnconfiguredSkip = false;
+
+    function logUnconfiguredSkipOnce() {
+        if (loggedUnconfiguredSkip) return;
+        loggedUnconfiguredSkip = true;
+        log('系统', '未配置推送渠道，已跳过推送提醒（可在设置中配置推送方式）');
+    }
 
     function enqueuePush<T>(task: () => Promise<T>): Promise<T> {
         const run = sendQueue.then(async () => {
@@ -115,7 +122,7 @@ function createReloginReminderService(options: ReloginReminderOptions) {
         if (!cfg) return null;
 
         const channel = String(cfg.channel || '').trim().toLowerCase();
-        if (!channel || channel === 'smtp') return null;
+        if (!channel || channel === 'none' || channel === 'smtp') return null;
         const endpoint = String(cfg.endpoint || '').trim();
         const token = String(cfg.token || '').trim();
         const secret = String(cfg.secret || '').trim();
@@ -184,6 +191,10 @@ function createReloginReminderService(options: ReloginReminderOptions) {
         const content = String(notification.content || payload.content || '').trim();
         const title = accountName ? `${baseTitle} ${accountName}` : baseTitle;
         const logLabel = String(payload.logLabel || '事件提醒').trim() || '事件提醒';
+        if (!cfg || isPushChannelUnconfigured(cfg)) {
+            logUnconfiguredSkipOnce();
+            return Promise.resolve();
+        }
         if (notification.dedupeKey) {
             const dedupeKey = `${accountId || 'global'}:${notification.dedupeKey}`;
             if (!claimNotificationDedupeKey(dedupeKey)) return Promise.resolve();
@@ -205,10 +216,12 @@ function createReloginReminderService(options: ReloginReminderOptions) {
                     : enabledTargets;
                 if (channelCfg?.ok === false && !topLevelInTargets) log('错误', channelCfg.reason);
                 if (!targets.length && !smtpChannel?.ok && !useTopLevel) {
+                    if (isPushChannelUnconfigured(cfg)) { logUnconfiguredSkipOnce(); return; }
                     if (!cfg) log('错误', '未找到下线提醒配置');
                     else if (!smtpChannel && channelCfg?.ok !== false) log('错误', '未启用已配置的推送渠道');
                     return;
                 }
+                loggedUnconfiguredSkip = false;
                 if (!title || !content) {
                     log('错误', '推送标题或内容为空');
                     return;
@@ -274,8 +287,8 @@ function createReloginReminderService(options: ReloginReminderOptions) {
             const reason = String(payload.reason || 'unknown');
 
             const cfg = store.getOfflineReminder ? store.getOfflineReminder() : null;
-            if (!cfg) {
-                log('错误', '未找到下线提醒配置');
+            if (!cfg || isPushChannelUnconfigured(cfg)) {
+                logUnconfiguredSkipOnce();
                 return;
             }
 
@@ -284,6 +297,7 @@ function createReloginReminderService(options: ReloginReminderOptions) {
                 return;
             }
             log('系统', `触发下线提醒: 账号=${accountName || accountId}, 原因=${reason}`, { accountId, accountName, reason });
+
 
             const displayName = accountName || (accountId ? `账号 ${accountId}` : '账号');
             const customTitle = String(cfg.title || '').trim();
